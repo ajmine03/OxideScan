@@ -81,8 +81,10 @@ fun CropScreen(
             contentAlignment = Alignment.Center
         ) {
             if (bitmap != null) {
+                val imgAspect = bitmap.width.toFloat() / bitmap.height.coerceAtLeast(1).toFloat()
                 Box(
                     Modifier
+                        .aspectRatio(imgAspect)
                         .fillMaxSize()
                         .onSizeChanged { boxSize = it }
                         .pointerInput(boxSize) {
