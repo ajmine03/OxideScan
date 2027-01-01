@@ -1,5 +1,8 @@
 use image::{codecs::jpeg::JpegEncoder, RgbImage};
+use lopdf::{Dictionary, Document, Object, ObjectId};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::path::Path;
 
 /// Ready-to-use PDF size/quality presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -151,6 +154,117 @@ pub fn write_images_pdf<W: Write>(
     writer.write_all(&buf)
 }
 
+/// Merges multiple existing PDF files into a single output PDF file.
+pub fn merge_pdfs<P: AsRef<Path>>(inputs: &[P], output: P) -> io::Result<()> {
+    if inputs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "at least one input PDF is required",
+        ));
+    }
+
+    let mut max_id = 1u32;
+    let mut documents_pages: BTreeMap<ObjectId, Object> = BTreeMap::new();
+    let mut documents_objects: BTreeMap<ObjectId, Object> = BTreeMap::new();
+    let mut document = Document::with_version("1.5");
+
+    for path in inputs {
+        let mut doc = Document::load(path.as_ref())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        doc.renumber_objects_with(max_id);
+        max_id = doc.max_id + 1;
+
+        for (_, object_id) in doc.get_pages() {
+            if let Ok(obj) = doc.get_object(object_id) {
+                documents_pages.insert(object_id, obj.clone());
+            }
+        }
+        documents_objects.extend(doc.objects);
+    }
+
+    let mut catalog_object: Option<(ObjectId, Object)> = None;
+    let mut pages_object: Option<(ObjectId, Object)> = None;
+
+    for (object_id, object) in documents_objects {
+        match object.type_name().unwrap_or("") {
+            "Catalog" => {
+                catalog_object = Some((
+                    if let Some((id, _)) = catalog_object { id } else { object_id },
+                    object,
+                ));
+            }
+            "Pages" => {
+                if let Ok(dictionary) = object.as_dict() {
+                    let mut dictionary = dictionary.clone();
+                    if let Some((_, ref existing)) = pages_object {
+                        if let Ok(old_dict) = existing.as_dict() {
+                            dictionary.extend(old_dict);
+                        }
+                    }
+                    pages_object = Some((
+                        if let Some((id, _)) = pages_object { id } else { object_id },
+                        Object::Dictionary(dictionary),
+                    ));
+                }
+            }
+            "Page" | "Outlines" | "Outline" => {}
+            _ => {
+                document.objects.insert(object_id, object);
+            }
+        }
+    }
+
+    let Some((pages_id, pages_obj)) = pages_object else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Pages root not found"));
+    };
+    let Some((catalog_id, catalog_obj)) = catalog_object else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Catalog root not found"));
+    };
+
+    for (object_id, object) in &documents_pages {
+        if let Ok(dictionary) = object.as_dict() {
+            let mut dictionary = dictionary.clone();
+            dictionary.set("Parent", pages_id);
+            document.objects.insert(*object_id, Object::Dictionary(dictionary));
+        }
+    }
+
+    if let Ok(dictionary) = pages_obj.as_dict() {
+        let mut dictionary = dictionary.clone();
+        dictionary.set("Count", documents_pages.len() as u32);
+        dictionary.set(
+            "Kids",
+            documents_pages
+                .keys()
+                .map(|id| Object::Reference(*id))
+                .collect::<Vec<_>>(),
+        );
+        document.objects.insert(pages_id, Object::Dictionary(dictionary));
+    }
+
+    if let Ok(dictionary) = catalog_obj.as_dict() {
+        let mut dictionary = dictionary.clone();
+        dictionary.set("Pages", pages_id);
+        dictionary.remove(b"Outlines");
+        document.objects.insert(catalog_id, Object::Dictionary(dictionary));
+    } else {
+        let mut dict = Dictionary::new();
+        dict.set("Type", "Catalog");
+        dict.set("Pages", pages_id);
+        document.objects.insert(catalog_id, Object::Dictionary(dict));
+    }
+
+    document.trailer.set("Root", catalog_id);
+    document.max_id = document.objects.keys().map(|(id, _)| *id).max().unwrap_or(1);
+    document.renumber_objects();
+    document.adjust_zero_pages();
+
+    document
+        .save(output.as_ref())
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +291,29 @@ mod tests {
         write_images_pdf_with_preset(&mut high, &[img.clone()], CompressionPreset::High).unwrap();
         write_images_pdf_with_preset(&mut compact, &[img], CompressionPreset::Compact).unwrap();
         assert!(compact.len() < high.len());
+    }
+
+    #[test]
+    fn merges_two_generated_pdfs_into_two_pages() {
+        let img1 = RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]));
+        let img2 = RgbImage::from_pixel(64, 64, Rgb([200, 200, 200]));
+        let p1 = std::env::temp_dir().join("fastscan_merge_t1.pdf");
+        let p2 = std::env::temp_dir().join("fastscan_merge_t2.pdf");
+        let out = std::env::temp_dir().join("fastscan_merge_out.pdf");
+
+        let mut b1 = Vec::new();
+        let mut b2 = Vec::new();
+        write_images_pdf(&mut b1, &[img1], 80).unwrap();
+        write_images_pdf(&mut b2, &[img2], 80).unwrap();
+        std::fs::write(&p1, b1).unwrap();
+        std::fs::write(&p2, b2).unwrap();
+
+        merge_pdfs(&[&p1, &p2], &out).unwrap();
+        let merged = Document::load(&out).unwrap();
+        assert_eq!(merged.get_pages().len(), 2);
+
+        let _ = std::fs::remove_file(p1);
+        let _ = std::fs::remove_file(p2);
+        let _ = std::fs::remove_file(out);
     }
 }

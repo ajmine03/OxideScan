@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+lopdf = { version = "0.34", default-features = false, features = ["nom_parser"] }
