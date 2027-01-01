@@ -246,12 +246,89 @@ fn build_paper_mask(small: &RgbImage) -> Vec<bool> {
     erode(&e1)
 }
 
+/// Computes the counter-clockwise convex hull of a point set using Andrew's monotone chain.
+fn convex_hull(mut pts: Vec<(i32, i32)>) -> Vec<Point> {
+    pts.sort_unstable();
+    pts.dedup();
+    if pts.len() <= 3 {
+        return pts.into_iter().map(|(x, y)| Point::new(x as f32, y as f32)).collect();
+    }
+    let cross_i = |o: (i32, i32), a: (i32, i32), b: (i32, i32)| -> i64 {
+        (a.0 - o.0) as i64 * (b.1 - o.1) as i64 - (a.1 - o.1) as i64 * (b.0 - o.0) as i64
+    };
+
+    let mut lower = Vec::new();
+    for &p in &pts {
+        while lower.len() >= 2 && cross_i(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper = Vec::new();
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && cross_i(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower.into_iter().map(|(x, y)| Point::new(x as f32, y as f32)).collect()
+}
+
+/// Simplifies a convex hull polygon to its 4 best document corners by maximizing
+/// the enclosed quadrilateral area (robust against fingers/slight edge dents).
+fn best_quad_from_hull(hull: &[Point]) -> Option<Quad> {
+    if hull.len() < 4 {
+        return None;
+    }
+    // Subsample if hull is unusually dense to keep search instantaneous
+    let step = (hull.len() / 28).max(1);
+    let h: Vec<Point> = hull.iter().step_by(step).copied().collect();
+    let n = h.len();
+    if n < 4 {
+        return None;
+    }
+
+    let tri_area = |a: Point, b: Point, c: Point| -> f32 {
+        ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() * 0.5
+    };
+
+    let mut best_area = 0.0f32;
+    let mut best_pts = [h[0], h[1], h[2], h[3]];
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            for k in (j + 1)..n {
+                let a1 = tri_area(h[i], h[j], h[k]);
+                if a1 < best_area * 0.2 {
+                    continue;
+                }
+                for l in (k + 1)..n {
+                    let area = a1 + tri_area(h[i], h[k], h[l]);
+                    if area > best_area {
+                        best_area = area;
+                        best_pts = [h[i], h[j], h[k], h[l]];
+                    }
+                }
+            }
+        }
+    }
+
+    if best_area < 1.0 {
+        return None;
+    }
+    Some(Quad::from_points(best_pts))
+}
+
 /// Fast automatic document quad detector.
 ///
 /// 1. Keeps clean digital screenshots untouched.
 /// 2. Segments the bright, low-saturation paper sheet on any cluttered background
 ///    (hands, desk, floor, shoes, clothes).
-/// 3. Isolates the single largest connected paper region and extracts its 4 corners.
+/// 3. Isolates the single largest connected paper region, builds its convex hull,
+///    and selects the maximum-area inscribed quadrilateral (classic CV approach).
 /// 4. Validates convexity, angles, and opposite-side ratios.
 pub fn detect_document_quad(img: &RgbImage) -> Quad {
     let orig_w = img.width();
@@ -286,42 +363,13 @@ pub fn detect_document_quad(img: &RgbImage) -> Quad {
         return Quad::full_image(orig_w, orig_h);
     }
 
-    // Extract the 4 extreme corners of the largest paper blob
-    let mut min_sum = i32::MAX;
-    let mut max_sum = i32::MIN;
-    let mut min_diff = i32::MAX;
-    let mut max_diff = i32::MIN;
+    // Build convex hull of the largest paper blob and pick the max-area 4 corners
+    let pts: Vec<(i32, i32)> = blob.iter().map(|&(x, y)| (x as i32, y as i32)).collect();
+    let hull = convex_hull(pts);
+    let Some(candidate) = best_quad_from_hull(&hull) else {
+        return Quad::full_image(orig_w, orig_h);
+    };
 
-    let mut tl = Point::new(0.0, 0.0);
-    let mut tr = Point::new((sw - 1) as f32, 0.0);
-    let mut br = Point::new((sw - 1) as f32, (sh - 1) as f32);
-    let mut bl = Point::new(0.0, (sh - 1) as f32);
-
-    for &(x, y) in &blob {
-        let xi = x as i32;
-        let yi = y as i32;
-        let sum = xi + yi;
-        let diff = yi - xi;
-
-        if sum < min_sum {
-            min_sum = sum;
-            tl = Point::new(x as f32, y as f32);
-        }
-        if sum > max_sum {
-            max_sum = sum;
-            br = Point::new(x as f32, y as f32);
-        }
-        if diff < min_diff {
-            min_diff = diff;
-            tr = Point::new(x as f32, y as f32);
-        }
-        if diff > max_diff {
-            max_diff = diff;
-            bl = Point::new(x as f32, y as f32);
-        }
-    }
-
-    let candidate = Quad { tl, tr, br, bl };
     let quad_area_ratio = candidate.area() / img_area;
 
     if !(0.15..=0.97).contains(&quad_area_ratio) || !is_plausible_document_quad(&candidate) {
