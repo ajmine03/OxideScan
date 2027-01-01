@@ -68,4 +68,7 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$camerax")
     implementation("androidx.camera:camera-lifecycle:$camerax")
     implementation("androidx.camera:camera-view:$camerax")
+
+    // On-device ONNX Runtime for DocAligner LCNet100 4-corner detection (Apache-2.0, ~4.6 MB model)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 }
