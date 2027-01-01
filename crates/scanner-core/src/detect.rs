@@ -179,6 +179,8 @@ fn build_paper_mask(small: &RgbImage) -> Vec<bool> {
     // without letting slightly darker gray floor tiles merge with the sheet.
     let luma_thresh = (p75 as i32 - 28).clamp(115, 205) as u8;
 
+    // Relax chroma slightly when pixel is very bright so tinted receipts/tickets
+    // (like blue bus ticket headers) stay part of the document.
     let mut mask = vec![false; w * h];
     for (i, px) in raw.chunks_exact(3).enumerate() {
         let r = px[0];
@@ -188,8 +190,7 @@ fn build_paper_mask(small: &RgbImage) -> Vec<bool> {
         let max_c = r.max(g).max(b);
         let min_c = r.min(g).min(b);
         let chroma = max_c - min_c;
-        // White/off-white paper is bright AND neutral (rejects warm wood, skin, floor tint)
-        if l >= luma_thresh && chroma <= 30 {
+        if (l >= luma_thresh && chroma <= 30) || (l >= 185 && chroma <= 65) {
             mask[i] = true;
         }
     }
@@ -379,5 +380,18 @@ pub fn detect_document_quad(img: &RgbImage) -> Quad {
 
     let inv_sx = orig_w as f32 / sw as f32;
     let inv_sy = orig_h as f32 / sh as f32;
-    candidate.scale(inv_sx, inv_sy)
+    let scaled = candidate.scale(inv_sx, inv_sy);
+
+    // Add a tiny safety margin (~1.2%) outward so thin colored borders/headers
+    // (e.g. receipt badges or table edges) are never shaved off by rounding/erosion.
+    let mx = orig_w as f32 * 0.012;
+    let my = orig_h as f32 * 0.012;
+    let max_x = orig_w.saturating_sub(1) as f32;
+    let max_y = orig_h.saturating_sub(1) as f32;
+    Quad {
+        tl: Point::new((scaled.tl.x - mx).clamp(0.0, max_x), (scaled.tl.y - my).clamp(0.0, max_y)),
+        tr: Point::new((scaled.tr.x + mx).clamp(0.0, max_x), (scaled.tr.y - my).clamp(0.0, max_y)),
+        br: Point::new((scaled.br.x + mx).clamp(0.0, max_x), (scaled.br.y + my).clamp(0.0, max_y)),
+        bl: Point::new((scaled.bl.x - mx).clamp(0.0, max_x), (scaled.bl.y + my).clamp(0.0, max_y)),
+    }
 }
