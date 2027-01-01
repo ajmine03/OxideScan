@@ -160,4 +160,32 @@ mod tests {
         fake_jpeg.extend_from_slice(&[0xFF, 0xD9]); // EOI
         assert_eq!(read_jpeg_exif_orientation(&fake_jpeg), 6);
     }
+
+    #[test]
+    fn screenshot_with_dark_header_is_not_warped_into_trapezoid() {
+        let (w, h) = (360u32, 780u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+        // Dark browser top bar
+        for y in 0..80 {
+            for x in 0..w {
+                img.put_pixel(x, y, Rgb([32, 33, 36]));
+            }
+        }
+        // Internal UI button & text rows
+        for y in 160..195 {
+            for x in 20..(w - 20) {
+                img.put_pixel(x, y, Rgb([70, 58, 120]));
+            }
+        }
+        for row in 0..8 {
+            let y0 = 240 + row * 45;
+            for y in y0..(y0 + 10) {
+                for x in 30..(w - 50) {
+                    img.put_pixel(x, y, Rgb([40, 40, 40]));
+                }
+            }
+        }
+        let q = detect_document_quad(&img);
+        assert_eq!(q, Quad::full_image(w, h));
+    }
 }
