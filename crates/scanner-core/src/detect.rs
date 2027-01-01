@@ -175,8 +175,9 @@ fn build_paper_mask(small: &RgbImage) -> Vec<bool> {
             break;
         }
     }
-    // Paper threshold stays adaptive even for shadowed indoor quiz sheets
-    let luma_thresh = (p75 as i32 - 38).clamp(105, 195) as u8;
+    // Paper threshold stays adaptive even for shadowed indoor quiz sheets,
+    // without letting slightly darker gray floor tiles merge with the sheet.
+    let luma_thresh = (p75 as i32 - 28).clamp(115, 205) as u8;
 
     let mut mask = vec![false; w * h];
     for (i, px) in raw.chunks_exact(3).enumerate() {
@@ -187,13 +188,13 @@ fn build_paper_mask(small: &RgbImage) -> Vec<bool> {
         let max_c = r.max(g).max(b);
         let min_c = r.min(g).min(b);
         let chroma = max_c - min_c;
-        // White/off-white paper is bright AND neutral (low color saturation)
-        if l >= luma_thresh && chroma <= 42 {
+        // White/off-white paper is bright AND neutral (rejects warm wood, skin, floor tint)
+        if l >= luma_thresh && chroma <= 30 {
             mask[i] = true;
         }
     }
 
-    // Light morphological closing (2x dilate then 2x erode) to bridge thick printed borders/tables inside the sheet
+    // Morphological helpers
     let dilate = |src: &[bool]| -> Vec<bool> {
         let mut out = vec![false; w * h];
         for y in 0..h {
@@ -240,10 +241,10 @@ fn build_paper_mask(small: &RgbImage) -> Vec<bool> {
         out
     };
 
-    let d1 = dilate(&mask);
-    let d2 = dilate(&d1);
-    let e1 = erode(&d2);
-    erode(&e1)
+    // Open (erode -> dilate) breaks thin bridges to floor/wires/rulers,
+    // then close (dilate -> erode) bridges dark printed lines inside the sheet.
+    let opened = dilate(&erode(&mask));
+    erode(&dilate(&opened))
 }
 
 /// Computes the counter-clockwise convex hull of a point set using Andrew's monotone chain.
