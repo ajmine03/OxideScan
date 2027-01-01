@@ -1,5 +1,5 @@
-use pdf_core::write_images_pdf;
-use scanner_core::{compose_collage, compose_id_card_a4, scan_image, FilterMode, ScanOptions};
+use pdf_core::{merge_pdfs, write_images_pdf};
+use scanner_core::{compose_collage, compose_id_card_a4, decode_oriented_rgb, scan_image, FilterMode, ScanOptions};
 use std::env;
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -11,7 +11,8 @@ fn print_usage() {
     eprintln!(
         "fastscan — lightweight, zero-bloat Rust document scanner\n\n\
          USAGE:\n  \
-           fastscan <output.pdf> <image1> [image2 ...] [OPTIONS]\n\n\
+           fastscan <output.pdf> <image1> [image2 ...] [OPTIONS]\n  \
+           fastscan --merge <output.pdf> <in1.pdf> <in2.pdf> [...]\n\n\
          OPTIONS:\n  \
            --filter <bw|magic|gray|lighten|orig>   Filter mode (default: bw)\n  \
            --quality <1-100>                       PDF JPEG quality (default: 82)\n  \
@@ -39,6 +40,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
+        return Ok(());
+    }
+
+    if args[0] == "--merge" {
+        if args.len() < 4 {
+            return Err("usage: fastscan --merge <output.pdf> <in1.pdf> <in2.pdf> [...]".into());
+        }
+        let t0 = Instant::now();
+        let out = &args[1];
+        let inputs: Vec<&str> = args[2..].iter().map(|s| s.as_str()).collect();
+        merge_pdfs(&inputs, out)?;
+        let size_kb = fs::metadata(out)?.len() as f64 / 1024.0;
+        println!(
+            "Merged {} PDFs -> {} ({:.1} KB) in {:.1}ms",
+            inputs.len(),
+            out,
+            size_kb,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
         return Ok(());
     }
 
@@ -120,7 +140,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut pages = Vec::with_capacity(inputs.len());
 
     for (idx, path) in inputs.iter().enumerate() {
-        let img = image::open(path)?.to_rgb8();
+        let raw = fs::read(path)?;
+        let img = decode_oriented_rgb(&raw)?;
         let res = scan_image(&img, &opts);
         println!(
             "[{}/{}] {} -> {}x{} | detect={:.1}ms warp={:.1}ms filter={:.1}ms",
