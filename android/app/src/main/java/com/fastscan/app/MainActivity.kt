@@ -270,11 +270,14 @@ fun FastScanApp() {
                 val imported = uris.mapNotNull { uri ->
                     context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 }.map { raw ->
+                    val previewSrc = makePreviewBytes(raw, 1280)
+                    val mlQuad = if (autoCrop) DocCornerDetector.detectNormalizedQuad(context, previewSrc) else null
                     ScanPage(
                         rawBytes = raw,
-                        previewSourceBytes = makePreviewBytes(raw, 1280),
+                        previewSourceBytes = previewSrc,
                         filter = defaultFilter,
-                        hd = activeHd
+                        hd = activeHd,
+                        manualQuad = mlQuad
                     )
                 }
                 if (imported.isNotEmpty()) {
@@ -311,11 +314,14 @@ fun FastScanApp() {
                 showCamera = false
                 isProcessing = true
                 ioExecutor.execute {
+                    val previewSrc = makePreviewBytes(rawBytes, 1280)
+                    val mlQuad = if (autoCrop) DocCornerDetector.detectNormalizedQuad(context, previewSrc) else null
                     val page = ScanPage(
                         rawBytes = rawBytes,
-                        previewSourceBytes = makePreviewBytes(rawBytes, 1280),
+                        previewSourceBytes = previewSrc,
                         filter = defaultFilter,
-                        hd = activeHd
+                        hd = activeHd,
+                        manualQuad = mlQuad
                     )
                     val rendered = try { renderPagePreview(page) } catch (_: Throwable) { page.previewSourceBytes }
                     runOnMain {
@@ -439,7 +445,9 @@ fun FastScanApp() {
             },
             onCropClick = {
                 ioExecutor.execute {
-                    val q = FastScanNative.detectDocumentQuad(activePage.previewSourceBytes)
+                    val q = activePage.manualQuad
+                        ?: DocCornerDetector.detectNormalizedQuad(context, activePage.previewSourceBytes)
+                        ?: FastScanNative.detectDocumentQuad(activePage.previewSourceBytes)
                     runOnMain {
                         if (q != null && q.size == 8) detectedQuad = q
                         showCropScreen = true
