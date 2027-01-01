@@ -194,49 +194,37 @@ pub fn detect_document_quad(img: &RgbImage) -> Quad {
     // Keep strong edges
     let threshold = (max_mag / 4).max(60);
 
-    let mut min_sum = i32::MAX;
-    let mut max_sum = i32::MIN;
-    let mut min_diff = i32::MAX;
-    let mut max_diff = i32::MIN;
-
-    let mut tl = Point::new(0.0, 0.0);
-    let mut tr = Point::new((sw - 1) as f32, 0.0);
-    let mut br = Point::new((sw - 1) as f32, (sh - 1) as f32);
-    let mut bl = Point::new(0.0, (sh - 1) as f32);
-    let mut edge_count = 0usize;
-
+    // Collect strong edge points, then take robust trimmed extremes (avoid single stray pixels!)
+    let mut edge_pts: Vec<(i32, i32)> = Vec::new();
     for y in 2..(h - 2) {
         for x in 2..(w - 2) {
             if mag[y * w + x] >= threshold {
-                edge_count += 1;
-                let xi = x as i32;
-                let yi = y as i32;
-                let sum = xi + yi;
-                let diff = yi - xi;
-
-                if sum < min_sum {
-                    min_sum = sum;
-                    tl = Point::new(x as f32, y as f32);
-                }
-                if sum > max_sum {
-                    max_sum = sum;
-                    br = Point::new(x as f32, y as f32);
-                }
-                if diff < min_diff {
-                    min_diff = diff;
-                    tr = Point::new(x as f32, y as f32);
-                }
-                if diff > max_diff {
-                    max_diff = diff;
-                    bl = Point::new(x as f32, y as f32);
-                }
+                edge_pts.push((x as i32, y as i32));
             }
         }
     }
 
-    if edge_count < 20 {
+    if edge_pts.len() < 20 {
         return Quad::full_image(orig_w, orig_h);
     }
+
+    // Use a small percentile trim (~1.5%) so desk clutter/noise doesn't pull corners outward
+    let trim = (edge_pts.len() / 70).min(12);
+
+    let mut by_sum = edge_pts.clone();
+    by_sum.sort_unstable_by_key(|&(x, y)| x + y);
+    let tl_raw = by_sum[trim];
+    let br_raw = by_sum[by_sum.len() - 1 - trim];
+
+    let mut by_diff = edge_pts;
+    by_diff.sort_unstable_by_key(|&(x, y)| y - x);
+    let tr_raw = by_diff[trim];
+    let bl_raw = by_diff[by_diff.len() - 1 - trim];
+
+    let tl = Point::new(tl_raw.0 as f32, tl_raw.1 as f32);
+    let tr = Point::new(tr_raw.0 as f32, tr_raw.1 as f32);
+    let br = Point::new(br_raw.0 as f32, br_raw.1 as f32);
+    let bl = Point::new(bl_raw.0 as f32, bl_raw.1 as f32);
 
     let candidate = Quad { tl, tr, br, bl };
     let img_area = (sw * sh) as f32;
