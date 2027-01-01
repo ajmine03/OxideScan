@@ -1,10 +1,15 @@
 pub mod detect;
 pub mod filter;
 pub mod geometry;
+pub mod tools;
 
 pub use detect::detect_document_quad;
 pub use filter::{apply_filter, FilterMode};
 pub use geometry::{perspective_warp, Point, Quad};
+pub use tools::{
+    compose_collage, compose_id_card_a4, mosaic_rect, redact_rect, rotate, sharpen_hd,
+    stamp_overlay, Rect,
+};
 
 use image::RgbImage;
 use std::time::{Duration, Instant};
@@ -14,6 +19,8 @@ pub struct ScanOptions {
     pub auto_crop: bool,
     pub filter: FilterMode,
     pub manual_quad: Option<Quad>,
+    pub rotate_degrees: u32,
+    pub hd_sharpen: bool,
 }
 
 impl Default for ScanOptions {
@@ -22,6 +29,8 @@ impl Default for ScanOptions {
             auto_crop: true,
             filter: FilterMode::BlackWhite,
             manual_quad: None,
+            rotate_degrees: 0,
+            hd_sharpen: false,
         }
     }
 }
@@ -55,7 +64,13 @@ pub fn scan_image(src: &RgbImage, opts: &ScanOptions) -> ScanResult {
     let warp_time = t1.elapsed();
 
     let t2 = Instant::now();
-    let image = apply_filter(&warped, opts.filter);
+    let mut image = apply_filter(&warped, opts.filter);
+    if opts.hd_sharpen {
+        image = sharpen_hd(&image, 0.75);
+    }
+    if opts.rotate_degrees % 360 != 0 {
+        image = rotate(&image, opts.rotate_degrees);
+    }
     let filter_time = t2.elapsed();
 
     ScanResult {
@@ -93,5 +108,29 @@ mod tests {
         let bw = apply_filter(&img, FilterMode::BlackWhite);
         assert_eq!(bw.get_pixel(10, 10).0, [255, 255, 255]);
         assert_eq!(bw.get_pixel(60, 60).0, [0, 0, 0]);
+    }
+
+    #[test]
+    fn redact_and_mosaic_modify_pixels_permanently() {
+        let mut img = RgbImage::from_pixel(64, 64, Rgb([200, 100, 50]));
+        redact_rect(&mut img, Rect::new(10, 10, 20, 20), [0, 0, 0]);
+        assert_eq!(img.get_pixel(15, 15).0, [0, 0, 0]);
+        assert_eq!(img.get_pixel(5, 5).0, [200, 100, 50]);
+
+        mosaic_rect(&mut img, Rect::new(8, 8, 16, 16), 8);
+        // Mixed block should now be darker than original background
+        assert!(img.get_pixel(12, 12).0[0] < 200);
+    }
+
+    #[test]
+    fn id_card_a4_and_collage_produce_expected_layouts() {
+        let front = RgbImage::from_pixel(400, 250, Rgb([220, 220, 220]));
+        let back = RgbImage::from_pixel(400, 250, Rgb([180, 180, 180]));
+        let a4 = compose_id_card_a4(&front, &back, 1000);
+        assert_eq!(a4.width(), 1000);
+        assert!(a4.height() > 1400);
+
+        let collage = compose_collage(&[front, back], 2, 300, 16);
+        assert_eq!(collage.width(), 2 * 300 + 3 * 16);
     }
 }
