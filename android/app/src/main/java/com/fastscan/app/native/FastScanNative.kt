@@ -66,6 +66,11 @@ object FastScanNative {
         quality: Int
     ): String
 
+    external fun mergePdfs(
+        pdfPaths: Array<String>,
+        outputPath: String
+    ): String
+
     external fun composeCollageToJpeg(
         imagePaths: Array<String>,
         cols: Int,

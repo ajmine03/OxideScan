@@ -1,7 +1,7 @@
 use jni::objects::{JByteArray, JClass, JFloatArray, JObjectArray, JString};
 use jni::sys::{jboolean, jbyteArray, jfloatArray, jint, jstring, JNI_TRUE};
 use jni::JNIEnv;
-use pdf_core::{encode_jpeg, write_images_pdf};
+use pdf_core::{encode_jpeg, merge_pdfs, write_images_pdf};
 use scanner_core::{
     compose_collage, compose_id_card_a4, decode_oriented_rgb, detect_document_quad, mosaic_rect,
     redact_rect, scan_image, stamp_overlay, FilterMode, Point, Quad, Rect, ScanOptions,
@@ -298,6 +298,46 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_exportImagesT
         return make_err(&env, &format!("failed writing pdf: {e}"));
     }
 
+    make_err(&env, "")
+}
+
+/// Merges multiple existing PDF files into one output PDF.
+/// Returns an empty string on success, or an error message on failure.
+#[no_mangle]
+pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_mergePdfs(
+    mut env: JNIEnv,
+    _class: JClass,
+    pdf_paths: JObjectArray,
+    output_path: JString,
+) -> jstring {
+    let make_err = |env: &JNIEnv, msg: &str| -> jstring {
+        env.new_string(msg)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    };
+
+    let out_path: String = match env.get_string(&output_path) {
+        Ok(s) => s.into(),
+        Err(e) => return make_err(&env, &format!("invalid output path: {e}")),
+    };
+    let len = match env.get_array_length(&pdf_paths) {
+        Ok(l) => l,
+        Err(e) => return make_err(&env, &format!("invalid pdf_paths array: {e}")),
+    };
+    let mut inputs = Vec::with_capacity(len.max(0) as usize);
+    for i in 0..len {
+        let Ok(obj) = env.get_object_array_element(&pdf_paths, i) else {
+            return make_err(&env, &format!("failed reading pdf_paths[{i}]"));
+        };
+        let jstr = JString::from(obj);
+        let Ok(p) = env.get_string(&jstr) else {
+            return make_err(&env, &format!("invalid utf8 pdf_paths[{i}]"));
+        };
+        inputs.push(String::from(p));
+    }
+    if let Err(e) = merge_pdfs(&inputs, out_path) {
+        return make_err(&env, &format!("merge failed: {e}"));
+    }
     make_err(&env, "")
 }
 
