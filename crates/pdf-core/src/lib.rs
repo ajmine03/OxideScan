@@ -1,6 +1,37 @@
 use image::{codecs::jpeg::JpegEncoder, RgbImage};
 use std::io::{self, Write};
 
+/// Ready-to-use PDF size/quality presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompressionPreset {
+    /// Crisp archival quality (JPEG q=90)
+    High,
+    /// Good quality & small size (JPEG q=78)
+    #[default]
+    Balanced,
+    /// Smallest file for email/chat sharing (JPEG q=52)
+    Compact,
+}
+
+impl CompressionPreset {
+    pub const fn jpeg_quality(self) -> u8 {
+        match self {
+            Self::High => 90,
+            Self::Balanced => 78,
+            Self::Compact => 52,
+        }
+    }
+}
+
+/// Writes a PDF using a named compression preset.
+pub fn write_images_pdf_with_preset<W: Write>(
+    writer: &mut W,
+    pages: &[RgbImage],
+    preset: CompressionPreset,
+) -> io::Result<()> {
+    write_images_pdf(writer, pages, preset.jpeg_quality())
+}
+
 /// Encodes an RGB image into JPEG bytes with the given quality (1..=100).
 pub fn encode_jpeg(img: &RgbImage, quality: u8) -> Result<Vec<u8>, image::ImageError> {
     let mut out = Vec::new();
@@ -133,5 +164,18 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-1.4\n"));
         assert!(pdf.ends_with(b"%%EOF\n"));
         assert!(pdf.windows(b"/DCTDecode".len()).any(|w| w == b"/DCTDecode"));
+    }
+
+    #[test]
+    fn compact_preset_is_smaller_than_high_on_detailed_image() {
+        let img = RgbImage::from_fn(200, 200, |x, y| {
+            let v = ((x * 37 + y * 91) % 255) as u8;
+            Rgb([v, v.wrapping_mul(3), 255 - v])
+        });
+        let mut high = Vec::new();
+        let mut compact = Vec::new();
+        write_images_pdf_with_preset(&mut high, &[img.clone()], CompressionPreset::High).unwrap();
+        write_images_pdf_with_preset(&mut compact, &[img], CompressionPreset::Compact).unwrap();
+        assert!(compact.len() < high.len());
     }
 }
