@@ -8,8 +8,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.util.Log
 import java.io.ByteArrayInputStream
 import java.nio.FloatBuffer
+import kotlin.math.abs
 import kotlin.math.max
 
 /**
@@ -19,9 +21,14 @@ import kotlin.math.max
  * Output: 'heatmap' float32      [1, 4, H, W], Sigmoid heatmaps (0=TL, 1=TR, 2=BR, 3=BL)
  */
 object DocCornerDetector {
+    private const val TAG = "OxideScanML"
     private const val MODEL_ASSET = "docaligner-lcnet100.onnx"
     private const val INPUT_SIZE = 256
-    private const val MIN_CONFIDENCE = 0.25f
+    private const val MIN_CONFIDENCE = 0.12f
+
+    @Volatile
+    var lastStatus: String = "uninitialized"
+        private set
 
     @Volatile
     private var env: OrtEnvironment? = null
@@ -44,13 +51,17 @@ object DocCornerDetector {
                     val modelBytes = context.assets.open(MODEL_ASSET).use { it.readBytes() }
                     val opts = OrtSession.SessionOptions().apply {
                         setIntraOpNumThreads(2)
-                        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
                     }
                     val ortSession = ortEnv.createSession(modelBytes, opts)
                     env = ortEnv
                     session = ortSession
+                    lastStatus = "ready (inputs=${ortSession.inputNames}, outputs=${ortSession.outputNames})"
+                    Log.i(TAG, lastStatus)
                     ortEnv to ortSession
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    lastStatus = "init_error: ${t.javaClass.simpleName}: ${t.message}"
+                    Log.e(TAG, lastStatus, t)
                     null
                 }
             }
@@ -63,7 +74,10 @@ object DocCornerDetector {
      */
     fun detectNormalizedQuad(context: Context, imageBytes: ByteArray): FloatArray? {
         val (ortEnv, ortSession) = ensureSession(context) ?: return null
-        val bitmap = decodeOrientedDownscaled(imageBytes, 640) ?: return null
+        val bitmap = decodeOrientedDownscaled(imageBytes, 640) ?: run {
+            lastStatus = "decode_null"
+            return null
+        }
         val resized = Bitmap.createScaledBitmap(bitmap, INPUT_SIZE, INPUT_SIZE, true)
         if (resized !== bitmap) bitmap.recycle()
 
@@ -87,10 +101,25 @@ object DocCornerDetector {
             inputTensor = OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(floatData), shape)
             val inputName = ortSession.inputNames.firstOrNull() ?: "img"
             results = ortSession.run(mapOf(inputName to inputTensor))
-            val rawOut = results[0].value
-            val quad = extractCorners(rawOut)
-            if (quad != null && isSaneQuad(quad)) quad else null
-        } catch (_: Throwable) {
+
+            val outTensor = results[0] as? OnnxTensor ?: run {
+                lastStatus = "output_not_tensor: ${results[0]?.javaClass?.simpleName}"
+                return null
+            }
+            val outShape = outTensor.info.shape
+            val fb = outTensor.floatBuffer
+            val quad = extractCornersFromBuffer(fb, outShape)
+            if (quad != null && isSaneQuad(quad)) {
+                lastStatus = "ok (shape=${outShape.contentToString()})"
+                Log.i(TAG, lastStatus)
+                quad
+            } else {
+                Log.w(TAG, "fallback: $lastStatus")
+                null
+            }
+        } catch (t: Throwable) {
+            lastStatus = "run_error: ${t.javaClass.simpleName}: ${t.message}"
+            Log.e(TAG, lastStatus, t)
             null
         } finally {
             try { results?.close() } catch (_: Throwable) {}
@@ -98,26 +127,33 @@ object DocCornerDetector {
         }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    private fun extractCorners(rawOut: Any?): FloatArray? {
-        val batch = rawOut as? Array<Array<Array<FloatArray>>> ?: return null
-        if (batch.isEmpty() || batch[0].size < 4) return null
-        val maps = batch[0]
+    private fun extractCornersFromBuffer(fb: FloatBuffer, shape: LongArray): FloatArray? {
+        if (shape.size != 4 || shape[1] < 4L) {
+            lastStatus = "bad_shape: ${shape.contentToString()}"
+            return null
+        }
+        val h = shape[2].toInt()
+        val w = shape[3].toInt()
+        val mapSize = h * w
+        if (mapSize <= 0 || fb.remaining() < 4 * mapSize) {
+            lastStatus = "bad_buffer: rem=${fb.remaining()} need=${4 * mapSize}"
+            return null
+        }
+
+        val data = FloatArray(4 * mapSize)
+        fb.get(data)
+
         val out = FloatArray(8)
-
+        val peaks = FloatArray(4)
         for (c in 0 until 4) {
-            val hm = maps[c]
-            val h = hm.size
-            val w = if (h > 0) hm[0].size else 0
-            if (h <= 0 || w <= 0) return null
-
-            var maxVal = 0f
+            val offset = c * mapSize
+            var maxVal = -1f
             var peakX = 0
             var peakY = 0
             for (y in 0 until h) {
-                val row = hm[y]
+                val rowOff = offset + y * w
                 for (x in 0 until w) {
-                    val v = row[x]
+                    val v = data[rowOff + x]
                     if (v > maxVal) {
                         maxVal = v
                         peakX = x
@@ -125,7 +161,11 @@ object DocCornerDetector {
                     }
                 }
             }
-            if (maxVal < MIN_CONFIDENCE) return null
+            peaks[c] = maxVal
+            if (maxVal < MIN_CONFIDENCE) {
+                lastStatus = "low_conf: c=$c peak=$maxVal"
+                return null
+            }
 
             // Sub-pixel centroid refinement in 5x5 window around peak
             var sumW = 0f
@@ -137,9 +177,9 @@ object DocCornerDetector {
             val x1 = (peakX + 2).coerceAtMost(w - 1)
             val thr = maxVal * 0.5f
             for (y in y0..y1) {
-                val row = hm[y]
+                val rowOff = offset + y * w
                 for (x in x0..x1) {
-                    val v = row[x]
+                    val v = data[rowOff + x]
                     if (v >= thr) {
                         sumW += v
                         sumX += x * v
@@ -153,19 +193,23 @@ object DocCornerDetector {
             out[c * 2] = (cx / (w - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
             out[c * 2 + 1] = (cy / (h - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
         }
+        lastStatus = "peaks=${peaks.joinToString(",") { "%.2f".format(it) }}"
         return out
     }
 
     private fun isSaneQuad(q: FloatArray): Boolean {
         if (q.size != 8) return false
-        // Shoelace area on normalized 0..1 quad must cover at least 12% of the image
         var area = 0f
         for (i in 0 until 4) {
             val j = (i + 1) % 4
             area += q[i * 2] * q[j * 2 + 1] - q[j * 2] * q[i * 2 + 1]
         }
-        val normArea = kotlin.math.abs(area) * 0.5f
-        return normArea in 0.12f..0.99f
+        val normArea = abs(area) * 0.5f
+        if (normArea !in 0.12f..0.99f) {
+            lastStatus = "bad_area=$normArea"
+            return false
+        }
+        return true
     }
 
     private fun decodeOrientedDownscaled(bytes: ByteArray, maxSide: Int): Bitmap? {
