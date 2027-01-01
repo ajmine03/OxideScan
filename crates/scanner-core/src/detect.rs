@@ -245,7 +245,68 @@ fn build_paper_mask(small: &RgbImage) -> Vec<bool> {
     // Open (erode -> dilate) breaks thin bridges to floor/wires/rulers,
     // then close (dilate -> erode) bridges dark printed lines inside the sheet.
     let opened = dilate(&erode(&mask));
-    erode(&dilate(&opened))
+    let core = erode(&dilate(&opened));
+
+    // Seed-grow from the largest bright paper core into smoothly shadowed regions
+    // of the SAME sheet (prevents cutting off shadowed bottom of MOSFET or top of ESP32!).
+    let seed_blob = largest_connected_component(&core, w, h);
+    if seed_blob.is_empty() {
+        return core;
+    }
+
+    let mut grown = vec![false; w * h];
+    let mut visited = vec![false; w * h];
+    let mut queue = VecDeque::with_capacity(seed_blob.len());
+
+    let luma_at = |i: usize| -> i32 {
+        let p = i * 3;
+        ((raw[p] as u32 * 299 + raw[p + 1] as u32 * 587 + raw[p + 2] as u32 * 114) / 1000) as i32
+    };
+    let chroma_at = |i: usize| -> u8 {
+        let p = i * 3;
+        let (r, g, b) = (raw[p], raw[p + 1], raw[p + 2]);
+        r.max(g).max(b) - r.min(g).min(b)
+    };
+
+    for &(x, y) in &seed_blob {
+        let idx = y * w + x;
+        grown[idx] = true;
+        visited[idx] = true;
+        queue.push_back((x, y, luma_at(idx)));
+    }
+
+    // Shadow floor: don't grow into very dark backgrounds (desk/breadboard/black bezel)
+    let min_shadow_luma = 82i32;
+
+    while let Some((cx, cy, cl)) = queue.pop_front() {
+        let neighbors = [
+            (cx.wrapping_sub(1), cy),
+            (cx + 1, cy),
+            (cx, cy.wrapping_sub(1)),
+            (cx, cy + 1),
+        ];
+        for (nx, ny) in neighbors {
+            if nx >= w || ny >= h {
+                continue;
+            }
+            let ni = ny * w + nx;
+            if visited[ni] {
+                continue;
+            }
+            visited[ni] = true;
+            let nl = luma_at(ni);
+            let nc = chroma_at(ni);
+            // Smooth shadow gradient along neutral paper passes; sharp edges or colored
+            // desk/hands/shirt/book-cover stop immediately.
+            if nl >= min_shadow_luma && nc <= 24 && (nl - cl).abs() <= 9 {
+                grown[ni] = true;
+                queue.push_back((nx, ny, nl));
+            }
+        }
+    }
+
+    // One light close to bridge thin dark lines/tables sitting inside the shadowed area
+    erode(&dilate(&grown))
 }
 
 /// Computes the counter-clockwise convex hull of a point set using Andrew's monotone chain.
