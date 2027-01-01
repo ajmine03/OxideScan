@@ -112,14 +112,42 @@ fn adaptive_bw(img: &RgbImage, sensitivity: f32) -> RgbImage {
     RgbImage::from_raw(img.width(), img.height(), dst).expect("valid dimensions")
 }
 
-/// Local shadow removal + background whitening (scanner "Magic Color").
-/// Keeps fine text, thin diagram lines, and colored logos rich and readable
-/// while turning shadowed/gray paper cleanly white.
+/// Computes per-channel (R, G, B) summed-area tables (integral images).
+fn build_integral_rgb(img: &RgbImage) -> ([Vec<u64>; 3], usize, usize) {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let stride = w + 1;
+    let mut sat = [
+        vec![0u64; stride * (h + 1)],
+        vec![0u64; stride * (h + 1)],
+        vec![0u64; stride * (h + 1)],
+    ];
+    let raw = img.as_raw();
+
+    for y in 0..h {
+        let mut row_sum = [0u64; 3];
+        let sat_row = (y + 1) * stride;
+        let prev_sat_row = y * stride;
+        let img_row = y * w * 3;
+        for x in 0..w {
+            let idx = img_row + x * 3;
+            for c in 0..3 {
+                row_sum[c] += raw[idx + c] as u64;
+                sat[c][sat_row + x + 1] = sat[c][prev_sat_row + x + 1] + row_sum[c];
+            }
+        }
+    }
+    (sat, stride, w)
+}
+
+/// Per-channel (R, G, B) illumination flattening + auto white-balance ("Magic Color").
+/// Removes warm/yellow indoor color casts and uneven shadows while keeping black ink
+/// deep/crisp and preserving colored logos and stamps.
 fn magic_color(img: &RgbImage) -> RgbImage {
     let w = img.width() as usize;
     let h = img.height() as usize;
-    let radius = (w.max(h) / 22).clamp(16, 56);
-    let (sat, stride, _) = build_integral_luma(img);
+    let radius = (w.max(h) / 18).clamp(20, 64);
+    let (sat_rgb, stride, _) = build_integral_rgb(img);
     let src = img.as_raw();
     let mut dst = vec![0u8; src.len()];
     let row_bytes = w * 3;
@@ -130,17 +158,29 @@ fn magic_color(img: &RgbImage) -> RgbImage {
             let in_row = &src[y * row_bytes..(y + 1) * row_bytes];
             for x in 0..w {
                 let idx = x * 3;
-                let mean = box_mean(&sat, stride, w, h, x, y, radius).max(28.0);
-                // Estimate local paper brightness slightly above the window mean so
-                // dark text doesn't pull the denominator down and wash out thin ink.
-                let paper_ref = (mean * 1.06).min(255.0);
+                // Estimate local paper background color independently per RGB channel.
+                // Scaling slightly upward (+7%) keeps dark ink from pulling paper_ref down.
+                let mut r_bg = (box_mean(&sat_rgb[0], stride, w, h, x, y, radius) * 1.07).clamp(32.0, 255.0);
+                let mut g_bg = (box_mean(&sat_rgb[1], stride, w, h, x, y, radius) * 1.07).clamp(32.0, 255.0);
+                let mut b_bg = (box_mean(&sat_rgb[2], stride, w, h, x, y, radius) * 1.07).clamp(32.0, 255.0);
+
+                // Avoid over-correcting very vivid colored regions (like blue banners or red LEDs)
+                let avg_bg = (r_bg + g_bg + b_bg) / 3.0;
+                r_bg = r_bg * 0.72 + avg_bg * 0.28;
+                g_bg = g_bg * 0.72 + avg_bg * 0.28;
+                b_bg = b_bg * 0.72 + avg_bg * 0.28;
+                let bgs = [r_bg, g_bg, b_bg];
+
                 for c in 0..3 {
-                    let ratio = (in_row[idx + c] as f32 / paper_ref).clamp(0.0, 1.2);
-                    // Only pure bright paper becomes 255; ink strokes are darkened via gamma curve
-                    let cleaned = if ratio >= 0.96 {
+                    let ratio = (in_row[idx + c] as f32 / bgs[c]).clamp(0.0, 1.25);
+                    // Clean white paper snap + deeper black-point tone curve for crisp ink
+                    let cleaned = if ratio >= 0.94 {
                         255.0
                     } else {
-                        (ratio / 0.96).powf(2.1) * 255.0
+                        let norm = (ratio / 0.94).clamp(0.0, 1.0);
+                        // Gentle black-point crush + gamma 2.25 for deep rich text
+                        let bp = ((norm - 0.14) / 0.86).clamp(0.0, 1.0);
+                        bp.powf(2.25) * 255.0
                     };
                     out_row[idx + c] = cleaned.round().clamp(0.0, 255.0) as u8;
                 }
