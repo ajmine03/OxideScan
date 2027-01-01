@@ -3,8 +3,8 @@ use jni::sys::{jboolean, jbyteArray, jfloatArray, jint, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use pdf_core::{encode_jpeg, write_images_pdf};
 use scanner_core::{
-    compose_collage, compose_id_card_a4, detect_document_quad, mosaic_rect, redact_rect,
-    scan_image, stamp_overlay, FilterMode, Point, Quad, Rect, ScanOptions,
+    compose_collage, compose_id_card_a4, decode_oriented_rgb, detect_document_quad, mosaic_rect,
+    redact_rect, scan_image, stamp_overlay, FilterMode, Point, Quad, Rect, ScanOptions,
 };
 use std::fs::File;
 use std::io::BufWriter;
@@ -37,8 +37,8 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_scanImageToJp
         Err(_) => return std::ptr::null_mut(),
     };
 
-    let img = match image::load_from_memory(&bytes) {
-        Ok(i) => i.to_rgb8(),
+    let img = match decode_oriented_rgb(&bytes) {
+        Ok(i) => i,
         Err(_) => return std::ptr::null_mut(),
     };
 
@@ -73,10 +73,9 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_detectDocumen
     let Ok(bytes) = env.convert_byte_array(input_bytes) else {
         return std::ptr::null_mut();
     };
-    let Ok(img) = image::load_from_memory(&bytes) else {
+    let Ok(rgb) = decode_oriented_rgb(&bytes) else {
         return std::ptr::null_mut();
     };
-    let rgb = img.to_rgb8();
     let w = rgb.width().max(1) as f32;
     let h = rgb.height().max(1) as f32;
     let q = detect_document_quad(&rgb);
@@ -114,10 +113,9 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_scanImageWith
     if env.get_float_array_region(&quad_norm, 0, &mut coords).is_err() {
         return std::ptr::null_mut();
     }
-    let Ok(img) = image::load_from_memory(&bytes) else {
+    let Ok(rgb) = decode_oriented_rgb(&bytes) else {
         return std::ptr::null_mut();
     };
-    let rgb = img.to_rgb8();
     let w = rgb.width().max(1) as f32;
     let h = rgb.height().max(1) as f32;
     let quad = Quad::from_points([
@@ -161,10 +159,9 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_applyPrivacyR
     let Ok(bytes) = env.convert_byte_array(input_bytes) else {
         return std::ptr::null_mut();
     };
-    let Ok(img) = image::load_from_memory(&bytes) else {
+    let Ok(mut rgb) = decode_oriented_rgb(&bytes) else {
         return std::ptr::null_mut();
     };
-    let mut rgb = img.to_rgb8();
     let iw = rgb.width() as f32;
     let ih = rgb.height() as f32;
     let rect = Rect::new(
@@ -205,11 +202,10 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_stampSignatur
     ) else {
         return std::ptr::null_mut();
     };
-    let (Ok(base_img), Ok(sig_img)) = (image::load_from_memory(&bb), image::load_from_memory(&sb))
+    let (Ok(mut base), Ok(sig_img)) = (decode_oriented_rgb(&bb), image::load_from_memory(&sb))
     else {
         return std::ptr::null_mut();
     };
-    let mut base = base_img.to_rgb8();
     let sig = sig_img.to_rgba8();
     let x = (x_norm.clamp(0.0, 1.0) * base.width() as f32).round() as i64;
     let y = (y_norm.clamp(0.0, 1.0) * base.height() as f32).round() as i64;
@@ -236,10 +232,10 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_composeIdCard
     ) else {
         return std::ptr::null_mut();
     };
-    let (Ok(front), Ok(back)) = (image::load_from_memory(&fb), image::load_from_memory(&bb)) else {
+    let (Ok(front), Ok(back)) = (decode_oriented_rgb(&fb), decode_oriented_rgb(&bb)) else {
         return std::ptr::null_mut();
     };
-    let a4 = compose_id_card_a4(&front.to_rgb8(), &back.to_rgb8(), 1654);
+    let a4 = compose_id_card_a4(&front, &back, 1654);
     let jpg = match encode_jpeg(&a4, quality.clamp(1, 100) as u8) {
         Ok(j) => j,
         Err(_) => return std::ptr::null_mut(),

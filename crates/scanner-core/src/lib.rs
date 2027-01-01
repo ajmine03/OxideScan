@@ -1,9 +1,11 @@
 pub mod detect;
+pub mod exif;
 pub mod filter;
 pub mod geometry;
 pub mod tools;
 
 pub use detect::detect_document_quad;
+pub use exif::{apply_exif_orientation, decode_oriented_rgb, read_jpeg_exif_orientation};
 pub use filter::{apply_filter, FilterMode};
 pub use geometry::{perspective_warp, Point, Quad};
 pub use tools::{
@@ -132,5 +134,30 @@ mod tests {
 
         let collage = compose_collage(&[front, back], 2, 300, 16);
         assert_eq!(collage.width(), 2 * 300 + 3 * 16);
+    }
+
+    #[test]
+    fn exif_orientation_rotates_and_parses_jpeg_header() {
+        let img = RgbImage::from_pixel(40, 20, Rgb([10, 20, 30]));
+        let rotated = apply_exif_orientation(img, 6);
+        assert_eq!((rotated.width(), rotated.height()), (20, 40));
+
+        // Minimal JPEG with APP1 Exif (little-endian) orientation tag = 6
+        let mut fake_jpeg = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE1, 0x00, 0x1E, // APP1 length = 30
+        ];
+        fake_jpeg.extend_from_slice(b"Exif\0\0");
+        fake_jpeg.extend_from_slice(b"II"); // little endian
+        fake_jpeg.extend_from_slice(&42u16.to_le_bytes());
+        fake_jpeg.extend_from_slice(&8u32.to_le_bytes()); // IFD offset
+        fake_jpeg.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+        fake_jpeg.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+        fake_jpeg.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        fake_jpeg.extend_from_slice(&1u32.to_le_bytes()); // count
+        fake_jpeg.extend_from_slice(&6u16.to_le_bytes()); // value = 6
+        fake_jpeg.extend_from_slice(&0u16.to_le_bytes()); // pad
+        fake_jpeg.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        assert_eq!(read_jpeg_exif_orientation(&fake_jpeg), 6);
     }
 }
