@@ -193,49 +193,57 @@ fn build_paper_mask(small: &RgbImage) -> Vec<bool> {
         }
     }
 
-    // Light 1px morphological closing (dilate then erode) to bridge dark text lines inside the sheet
-    let mut dilated = vec![false; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut any = false;
-            let y0 = y.saturating_sub(1);
-            let y1 = (y + 1).min(h - 1);
-            let x0 = x.saturating_sub(1);
-            let x1 = (x + 1).min(w - 1);
-            'outer: for yy in y0..=y1 {
-                for xx in x0..=x1 {
-                    if mask[yy * w + xx] {
-                        any = true;
-                        break 'outer;
+    // Light morphological closing (2x dilate then 2x erode) to bridge thick printed borders/tables inside the sheet
+    let dilate = |src: &[bool]| -> Vec<bool> {
+        let mut out = vec![false; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut any = false;
+                let y0 = y.saturating_sub(1);
+                let y1 = (y + 1).min(h - 1);
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(w - 1);
+                'outer: for yy in y0..=y1 {
+                    for xx in x0..=x1 {
+                        if src[yy * w + xx] {
+                            any = true;
+                            break 'outer;
+                        }
                     }
                 }
+                out[y * w + x] = any;
             }
-            dilated[y * w + x] = any;
         }
-    }
+        out
+    };
 
-    // Single erosion step to avoid inflating the paper boundary into hands/desk
-    let mut closed = vec![false; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut all = true;
-            let y0 = y.saturating_sub(1);
-            let y1 = (y + 1).min(h - 1);
-            let x0 = x.saturating_sub(1);
-            let x1 = (x + 1).min(w - 1);
-            'outer2: for yy in y0..=y1 {
-                for xx in x0..=x1 {
-                    if !dilated[yy * w + xx] {
-                        all = false;
-                        break 'outer2;
+    let erode = |src: &[bool]| -> Vec<bool> {
+        let mut out = vec![false; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut all = true;
+                let y0 = y.saturating_sub(1);
+                let y1 = (y + 1).min(h - 1);
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(w - 1);
+                'outer2: for yy in y0..=y1 {
+                    for xx in x0..=x1 {
+                        if !src[yy * w + xx] {
+                            all = false;
+                            break 'outer2;
+                        }
                     }
                 }
+                out[y * w + x] = all;
             }
-            closed[y * w + x] = all;
         }
-    }
+        out
+    };
 
-    closed
+    let d1 = dilate(&mask);
+    let d2 = dilate(&d1);
+    let e1 = erode(&d2);
+    erode(&e1)
 }
 
 /// Fast automatic document quad detector.
