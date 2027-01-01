@@ -157,6 +157,8 @@ fun FastScanApp() {
     var renameText by remember { mutableStateOf("") }
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
+    var showMergeDialog by remember { mutableStateOf(false) }
+    var selectedForMerge by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     fun renderPreviewAsync(page: ScanPage) {
         isProcessing = true
@@ -467,6 +469,14 @@ fun FastScanApp() {
                 },
                 actions = {
                     if (activeTab == AppTab.HOME) {
+                        if (docs.size >= 2) {
+                            IconButton(onClick = {
+                                selectedForMerge = emptySet()
+                                showMergeDialog = true
+                            }) {
+                                Icon(Icons.Default.CallMerge, contentDescription = "Merge PDFs")
+                            }
+                        }
                         IconButton(onClick = { showNewFolderDialog = true }) {
                             Icon(Icons.Default.CreateNewFolder, contentDescription = "New folder")
                         }
@@ -608,6 +618,67 @@ fun FastScanApp() {
             },
             dismissButton = {
                 TextButton(onClick = { showNewFolderDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showMergeDialog) {
+        AlertDialog(
+            onDismissRequest = { showMergeDialog = false },
+            title = { Text("Merge PDFs") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    docs.forEach { file ->
+                        val checked = file.absolutePath in selectedForMerge
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedForMerge = if (checked) selectedForMerge - file.absolutePath
+                                    else selectedForMerge + file.absolutePath
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = {
+                                    selectedForMerge = if (it) selectedForMerge + file.absolutePath
+                                    else selectedForMerge - file.absolutePath
+                                }
+                            )
+                            Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = selectedForMerge.size >= 2,
+                    onClick = {
+                        val toMerge = docs.filter { it.absolutePath in selectedForMerge }.map { it.absolutePath }
+                        showMergeDialog = false
+                        isProcessing = true
+                        ioExecutor.execute {
+                            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                            val outFile = File(currentDir, "Merged_$stamp.pdf")
+                            val err = FastScanNative.mergePdfs(toMerge.toTypedArray(), outFile.absolutePath)
+                            val refreshed = loadDocs(currentDir)
+                            runOnMain {
+                                isProcessing = false
+                                docs = refreshed
+                                if (err.isEmpty()) {
+                                    Toast.makeText(context, "Merged -> ${outFile.name}", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "Merge error: $err", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    }
+                ) { Text("Merge") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMergeDialog = false }) { Text("Cancel") }
             }
         )
     }
