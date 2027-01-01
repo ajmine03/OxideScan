@@ -1,7 +1,7 @@
 use jni::objects::{JByteArray, JClass, JFloatArray, JObjectArray, JString};
 use jni::sys::{jboolean, jbyteArray, jfloatArray, jint, jstring, JNI_TRUE};
 use jni::JNIEnv;
-use pdf_core::{encode_jpeg, merge_pdfs, write_images_pdf};
+use pdf_core::{encode_jpeg, merge_pdfs, write_images_pdf, write_jpegs_pdf};
 use scanner_core::{
     compose_collage, compose_id_card_a4, decode_oriented_rgb, detect_document_quad, mosaic_rect,
     redact_rect, scan_image, stamp_overlay, FilterMode, Point, Quad, Rect, ScanOptions,
@@ -272,7 +272,9 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_exportImagesT
         Err(e) => return make_err(&env, &format!("invalid paths array: {e}")),
     };
 
-    let mut pages = Vec::with_capacity(len.max(0) as usize);
+    let mut jpeg_pages: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(len.max(0) as usize);
+    let mut raw_pages = Vec::new();
+    let mut all_jpeg = true;
     for i in 0..len {
         let obj = match env.get_object_array_element(&image_paths, i) {
             Ok(o) => o,
@@ -283,8 +285,23 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_exportImagesT
             Ok(s) => s.into(),
             Err(e) => return make_err(&env, &format!("invalid utf8 path[{i}]: {e}")),
         };
+        // Fast path: read dimensions only + embed existing JPEG bytes directly (tiny RAM!)
+        let is_jpg = p.to_lowercase().ends_with(".jpg") || p.to_lowercase().ends_with(".jpeg");
+        if is_jpg && all_jpeg {
+            match (image::image_dimensions(&p), std::fs::read(&p)) {
+                (Ok((w, h)), Ok(bytes)) if bytes.starts_with(&[0xFF, 0xD8]) => {
+                    jpeg_pages.push((w, h, bytes));
+                    continue;
+                }
+                _ => {
+                    all_jpeg = false;
+                }
+            }
+        } else {
+            all_jpeg = false;
+        }
         match image::open(&p) {
-            Ok(img) => pages.push(img.to_rgb8()),
+            Ok(img) => raw_pages.push(img.to_rgb8()),
             Err(e) => return make_err(&env, &format!("failed opening {p}: {e}")),
         }
     }
@@ -294,7 +311,18 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_exportImagesT
         Err(e) => return make_err(&env, &format!("failed creating pdf: {e}")),
     };
     let mut writer = BufWriter::new(file);
-    if let Err(e) = write_images_pdf(&mut writer, &pages, quality.clamp(1, 100) as u8) {
+    let write_res = if all_jpeg && !jpeg_pages.is_empty() {
+        write_jpegs_pdf(&mut writer, &jpeg_pages)
+    } else {
+        // Fallback: if some paths were JPEG fast-pathed before a non-JPEG, decode them too
+        for (_, _, jpg) in jpeg_pages {
+            if let Ok(img) = image::load_from_memory(&jpg) {
+                raw_pages.push(img.to_rgb8());
+            }
+        }
+        write_images_pdf(&mut writer, &raw_pages, quality.clamp(1, 100) as u8)
+    };
+    if let Err(e) = write_res {
         return make_err(&env, &format!("failed writing pdf: {e}"));
     }
 
