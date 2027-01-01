@@ -1,0 +1,9 @@
+OxideScan Third-Party Attributions
+=================================
+
+1. DocAligner LCNet100 ONNX model (android/app/src/main/assets/docaligner-lcnet100.onnx)
+   - Upstream: https://github.com/DocsaidLab/DocAligner
+   - Mirror:   https://huggingface.co/kittypdf/DocAligner-ONNX
+   - License:  Apache-2.0
+   - SHA-256:  f4117b786e3a18470f3865c93f3c2bd69d9b998edd60f385574a5c665e79594e
+   - Purpose:  On-device 4-corner document detection (heatmap regression).
