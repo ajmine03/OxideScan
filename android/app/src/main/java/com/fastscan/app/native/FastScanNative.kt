@@ -11,12 +11,37 @@ object FastScanNative {
     const val FILTER_MAGIC_COLOR = 3
     const val FILTER_LIGHTEN = 4
 
+    const val PRIVACY_REDACT = 0
+    const val PRIVACY_MOSAIC = 1
+
+    external fun detectDocumentQuad(inputBytes: ByteArray): FloatArray?
+
     external fun scanImageToJpeg(
         inputBytes: ByteArray,
         autoCrop: Boolean,
         filterCode: Int,
         rotateDeg: Int,
         hdSharpen: Boolean,
+        quality: Int
+    ): ByteArray?
+
+    external fun scanImageWithQuad(
+        inputBytes: ByteArray,
+        quadNorm: FloatArray,
+        filterCode: Int,
+        rotateDeg: Int,
+        hdSharpen: Boolean,
+        quality: Int
+    ): ByteArray?
+
+    external fun applyPrivacyRect(
+        inputBytes: ByteArray,
+        xNorm: Float,
+        yNorm: Float,
+        wNorm: Float,
+        hNorm: Float,
+        mode: Int,
+        blockSize: Int,
         quality: Int
     ): ByteArray?
 
