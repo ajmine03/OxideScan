@@ -1,9 +1,10 @@
-use jni::objects::{JByteArray, JClass, JObjectArray, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jstring, JNI_TRUE};
+use jni::objects::{JByteArray, JClass, JFloatArray, JObjectArray, JString};
+use jni::sys::{jboolean, jbyteArray, jfloatArray, jint, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use pdf_core::{encode_jpeg, write_images_pdf};
 use scanner_core::{
-    compose_collage, compose_id_card_a4, scan_image, FilterMode, ScanOptions,
+    compose_collage, compose_id_card_a4, detect_document_quad, mosaic_rect, redact_rect,
+    scan_image, FilterMode, Point, Quad, Rect, ScanOptions,
 };
 use std::fs::File;
 use std::io::BufWriter;
@@ -62,7 +63,129 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_scanImageToJp
     }
 }
 
-/// Combines front & back ID card images onto a single A4 JPEG page.
+/// Detects the 4 document corners as normalized coordinates [tlx, tly, trx, try, brx, bry, blx, bly] in 0..1.
+#[no_mangle]
+pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_detectDocumentQuad(
+    env: JNIEnv,
+    _class: JClass,
+    input_bytes: JByteArray,
+) -> jfloatArray {
+    let Ok(bytes) = env.convert_byte_array(input_bytes) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(img) = image::load_from_memory(&bytes) else {
+        return std::ptr::null_mut();
+    };
+    let rgb = img.to_rgb8();
+    let w = rgb.width().max(1) as f32;
+    let h = rgb.height().max(1) as f32;
+    let q = detect_document_quad(&rgb);
+    let coords = [
+        q.tl.x / w, q.tl.y / h,
+        q.tr.x / w, q.tr.y / h,
+        q.br.x / w, q.br.y / h,
+        q.bl.x / w, q.bl.y / h,
+    ];
+    let Ok(out) = env.new_float_array(8) else {
+        return std::ptr::null_mut();
+    };
+    if env.set_float_array_region(&out, 0, &coords).is_err() {
+        return std::ptr::null_mut();
+    }
+    out.into_raw()
+}
+
+/// Scans an image using user-adjusted normalized quad corners [tlx, tly, trx, try, brx, bry, blx, bly].
+#[no_mangle]
+pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_scanImageWithQuad(
+    env: JNIEnv,
+    _class: JClass,
+    input_bytes: JByteArray,
+    quad_norm: JFloatArray,
+    filter_code: jint,
+    rotate_deg: jint,
+    hd_sharpen: jboolean,
+    quality: jint,
+) -> jbyteArray {
+    let Ok(bytes) = env.convert_byte_array(input_bytes) else {
+        return std::ptr::null_mut();
+    };
+    let mut coords = [0f32; 8];
+    if env.get_float_array_region(&quad_norm, 0, &mut coords).is_err() {
+        return std::ptr::null_mut();
+    }
+    let Ok(img) = image::load_from_memory(&bytes) else {
+        return std::ptr::null_mut();
+    };
+    let rgb = img.to_rgb8();
+    let w = rgb.width().max(1) as f32;
+    let h = rgb.height().max(1) as f32;
+    let quad = Quad::from_points([
+        Point::new(coords[0].clamp(0.0, 1.0) * w, coords[1].clamp(0.0, 1.0) * h),
+        Point::new(coords[2].clamp(0.0, 1.0) * w, coords[3].clamp(0.0, 1.0) * h),
+        Point::new(coords[4].clamp(0.0, 1.0) * w, coords[5].clamp(0.0, 1.0) * h),
+        Point::new(coords[6].clamp(0.0, 1.0) * w, coords[7].clamp(0.0, 1.0) * h),
+    ]);
+    let opts = ScanOptions {
+        auto_crop: false,
+        filter: filter_from_code(filter_code),
+        manual_quad: Some(quad),
+        rotate_degrees: rotate_deg.max(0) as u32,
+        hd_sharpen: hd_sharpen == JNI_TRUE,
+    };
+    let res = scan_image(&rgb, &opts);
+    let Ok(jpg) = encode_jpeg(&res.image, quality.clamp(1, 100) as u8) else {
+        return std::ptr::null_mut();
+    };
+    match env.byte_array_from_slice(&jpg) {
+        Ok(arr) => arr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Permanently burns a blackout redaction or mosaic blur box (normalized x,y,w,h in 0..1).
+/// `mode == 0` -> solid black redaction, `mode == 1` -> pixel mosaic blur.
+#[no_mangle]
+pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_applyPrivacyRect(
+    env: JNIEnv,
+    _class: JClass,
+    input_bytes: JByteArray,
+    x_norm: f32,
+    y_norm: f32,
+    w_norm: f32,
+    h_norm: f32,
+    mode: jint,
+    block_size: jint,
+    quality: jint,
+) -> jbyteArray {
+    let Ok(bytes) = env.convert_byte_array(input_bytes) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(img) = image::load_from_memory(&bytes) else {
+        return std::ptr::null_mut();
+    };
+    let mut rgb = img.to_rgb8();
+    let iw = rgb.width() as f32;
+    let ih = rgb.height() as f32;
+    let rect = Rect::new(
+        (x_norm.clamp(0.0, 1.0) * iw).round() as u32,
+        (y_norm.clamp(0.0, 1.0) * ih).round() as u32,
+        (w_norm.clamp(0.0, 1.0) * iw).round() as u32,
+        (h_norm.clamp(0.0, 1.0) * ih).round() as u32,
+    );
+    if mode == 1 {
+        mosaic_rect(&mut rgb, rect, block_size.max(4) as u32);
+    } else {
+        redact_rect(&mut rgb, rect, [0, 0, 0]);
+    }
+    let Ok(jpg) = encode_jpeg(&rgb, quality.clamp(1, 100) as u8) else {
+        return std::ptr::null_mut();
+    };
+    match env.byte_array_from_slice(&jpg) {
+        Ok(arr) => arr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
 #[no_mangle]
 pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_composeIdCardA4(
     env: JNIEnv,
