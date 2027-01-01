@@ -41,10 +41,9 @@ cargo build --release
 GitHub Actions (`.github/workflows/android.yml`) automatically compiles `libscanner_ffi.so` (`arm64-v8a`) and builds `app-debug.apk`. Download it from the **Actions** tab (or **Releases** on `v*` tags).
 
 ## Roadmap (Not Yet Implemented)
-- [ ] PDF merge/split/password encryption (AES-256)
+- [ ] PDF split / AES-256 password encryption
 - [ ] Optional offline ONNX OCR module (`ort`) → text extraction & searchable PDF
 - [ ] Export to `.docx` / `.xlsx`
-- [ ] Folders on Home screen
 
 ## License
 [MIT](LICENSE)
