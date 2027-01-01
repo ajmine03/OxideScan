@@ -1,44 +1,40 @@
-# fastscan
+<p align="center">
+  <img src="assets/logo.png" alt="OxideScan Logo" width="128" />
+</p>
 
-Ultra-lightweight, blazing fast, **zero-ads / zero-tracker / offline-first** document scanner engine, CLI, and Android app written in pure Rust + thin native Kotlin (Jetpack Compose + CameraX).
+<h1 align="center">OxideScan</h1>
 
-Built as a clean-room alternative to heavy, ad-supported mobile scanning apps.
+<p align="center">
+  Ultra-lightweight, blazing fast, <strong>zero-ads / zero-tracker / offline-first</strong> document scanner written in pure Rust + thin native Kotlin (Jetpack Compose + CameraX).
+</p>
 
-## Why fastscan?
+## Why OxideScan?
 - **Tiny footprint:** ~`1.6 MB` stripped CLI binary (fat LTO) — no OpenCV, no Flutter runtime, no ad/telemetry SDKs.
 - **Zero `INTERNET` permission** on Android — guaranteed offline-first privacy.
-- **Fast:** ~`77 ms` end-to-end on a `1600×2200` tilted shadowed document (detect + warp + filter + PDF export).
-- **Zero-dependency PDF writer:** embeds JPEG XObject streams directly into PDF 1.4 with A4 auto-fit and compression presets (`Compact`, `Balanced`, `High`).
-- **Multi-threaded:** uses `rayon` for parallel perspective warping and pixel filters.
+- **Fast:** ~`30 ms` for a 2-page PDF on Linux (`471×1023`), ~`77 ms` on a `1600×2200` tilted shadowed document.
+- **Clean-room & free:** All core and pro scanning tools unlocked offline with zero watermarks and zero subscriptions.
 
-## Workspace Crates
-- `crates/scanner-core` — Auto document quad detection (Sobel + diagonal projection), 8×8 homography solver + bilinear perspective warp, filters (`Original`, `Grayscale`, `BlackWhite` integral-image adaptive threshold, `MagicColor` shadow removal, `Lighten`), HD unsharp-mask sharpen, rotation, permanent blackout redaction, mosaic blur, ID card 2-sided A4 layout, collage grid, and alpha-blended signature stamp.
-- `crates/pdf-core` — Pure Rust PDF 1.4 generator with `High` / `Balanced` / `Compact` compression presets.
-- `crates/scanner-ffi` — Direct JNI bridge (`libscanner_ffi.so`) exposing scanning, manual crop, redaction/mosaic, signature stamping, ID card A4, collage, and PDF export to Android.
-- `crates/scanner-cli` — Standalone CLI binary (`fastscan`).
-- `android/` — Minimal Kotlin + Jetpack Compose + CameraX app with `Docs` (search, rename, share, delete), `Tools` grid (all free), `Settings`, interactive 4-corner `CropScreen`, `PrivacyToolScreen` (redact/mosaic), and `SignatureScreen`.
+## Workspace
+- `crates/scanner-core` — Auto document quad detection (with flat-screenshot protection), 8×8 homography solver + bilinear perspective warp, full JPEG EXIF orientation, filters (`Original`, `Grayscale`, `BlackWhite`, `MagicColor`, `Lighten`), HD sharpen, rotate, permanent blackout redaction, mosaic blur, ID card A4 layout, collage grid, and alpha-blended signature stamp.
+- `crates/pdf-core` — PDF 1.4 generator with `High` / `Balanced` / `Compact` compression presets plus `merge_pdfs` (via `lopdf`).
+- `crates/scanner-ffi` — Direct JNI bridge (`libscanner_ffi.so`) for Android.
+- `crates/scanner-cli` — Standalone CLI binary (`oxidescan`).
+- `android/` — Minimal Kotlin + Jetpack Compose + CameraX app with `Docs` (search, folders, grid/list toggle, rename, share, delete, merge PDFs), `Tools` grid, `Settings`, interactive 4-corner `CropScreen`, `PrivacyToolScreen` (redact/mosaic), and `SignatureScreen`.
 
 ## CLI Quick Start
 ```bash
 cargo test --workspace
 cargo build --release
-./target/release/fastscan output.pdf page1.jpg page2.jpg --filter bw --quality 82
+
+# Scan images to PDF
+./target/release/oxidescan output.pdf page1.jpg page2.jpg --filter bw --quality 82
+
+# Merge multiple PDFs
+./target/release/oxidescan --merge combined.pdf part1.pdf part2.pdf
 ```
 
-### CLI Options
-| Flag | Values | Description |
-| :--- | :--- | :--- |
-| `--filter` | `bw`, `magic`, `gray`, `lighten`, `orig` | Document enhancement filter (default: `bw`) |
-| `--quality` | `1`–`100` | Embedded JPEG quality inside PDF (default: `82`) |
-| `--rotate` | `0`, `90`, `180`, `270` | Rotate clockwise |
-| `--hd` | — | Enable HD unsharp-mask sharpening |
-| `--id-card` | — | Combine first 2 scans onto 1 A4 page |
-| `--collage` | `<cols>` | Combine all scans into a grid page |
-| `--no-crop` | — | Skip automatic edge detection & perspective warp |
-| `--save-images` | `<dir>` | Also save processed PNG pages |
-
 ## Android APK
-GitHub Actions (`.github/workflows/android.yml`) automatically compiles `libscanner_ffi.so` (`arm64-v8a`) and builds `app-debug.apk`. Download it from the **Actions** tab (or **Releases** on `v*` tags).
+GitHub Actions (`.github/workflows/android.yml`) automatically compiles `libscanner_ffi.so` (`arm64-v8a`) and builds `app-debug.apk`. Download `oxidescan-android-arm64-apk` from the **Actions** tab (or **Releases** on `v*` tags).
 
 ## Roadmap (Not Yet Implemented)
 - [ ] PDF split / AES-256 password encryption
