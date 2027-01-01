@@ -4,7 +4,7 @@ use jni::JNIEnv;
 use pdf_core::{encode_jpeg, write_images_pdf};
 use scanner_core::{
     compose_collage, compose_id_card_a4, detect_document_quad, mosaic_rect, redact_rect,
-    scan_image, FilterMode, Point, Quad, Rect, ScanOptions,
+    scan_image, stamp_overlay, FilterMode, Point, Quad, Rect, ScanOptions,
 };
 use std::fs::File;
 use std::io::BufWriter;
@@ -179,6 +179,42 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_applyPrivacyR
         redact_rect(&mut rgb, rect, [0, 0, 0]);
     }
     let Ok(jpg) = encode_jpeg(&rgb, quality.clamp(1, 100) as u8) else {
+        return std::ptr::null_mut();
+    };
+    match env.byte_array_from_slice(&jpg) {
+        Ok(arr) => arr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Alpha-blends a transparent PNG signature/stamp onto the base image at normalized (x, y).
+#[no_mangle]
+pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_stampSignatureOnJpeg(
+    env: JNIEnv,
+    _class: JClass,
+    base_bytes: JByteArray,
+    signature_png: JByteArray,
+    x_norm: f32,
+    y_norm: f32,
+    opacity: f32,
+    quality: jint,
+) -> jbyteArray {
+    let (Ok(bb), Ok(sb)) = (
+        env.convert_byte_array(base_bytes),
+        env.convert_byte_array(signature_png),
+    ) else {
+        return std::ptr::null_mut();
+    };
+    let (Ok(base_img), Ok(sig_img)) = (image::load_from_memory(&bb), image::load_from_memory(&sb))
+    else {
+        return std::ptr::null_mut();
+    };
+    let mut base = base_img.to_rgb8();
+    let sig = sig_img.to_rgba8();
+    let x = (x_norm.clamp(0.0, 1.0) * base.width() as f32).round() as i64;
+    let y = (y_norm.clamp(0.0, 1.0) * base.height() as f32).round() as i64;
+    stamp_overlay(&mut base, &sig, x, y, opacity);
+    let Ok(jpg) = encode_jpeg(&base, quality.clamp(1, 100) as u8) else {
         return std::ptr::null_mut();
     };
     match env.byte_array_from_slice(&jpg) {

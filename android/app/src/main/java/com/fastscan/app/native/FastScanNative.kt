@@ -45,6 +45,15 @@ object FastScanNative {
         quality: Int
     ): ByteArray?
 
+    external fun stampSignatureOnJpeg(
+        baseBytes: ByteArray,
+        signaturePng: ByteArray,
+        xNorm: Float,
+        yNorm: Float,
+        opacity: Float,
+        quality: Int
+    ): ByteArray?
+
     external fun composeIdCardA4(
         frontBytes: ByteArray,
         backBytes: ByteArray,
