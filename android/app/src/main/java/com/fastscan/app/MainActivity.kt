@@ -114,6 +114,13 @@ fun FastScanApp() {
     var currentRotate by remember { mutableIntStateOf(0) }
     var isProcessing by remember { mutableStateOf(false) }
 
+    var showCropScreen by remember { mutableStateOf(false) }
+    var detectedQuad by remember { mutableStateOf(floatArrayOf(0.05f, 0.05f, 0.95f, 0.05f, 0.95f, 0.95f, 0.05f, 0.95f)) }
+    var showPrivacyScreen by remember { mutableStateOf(false) }
+    var showSignatureScreen by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<File?>(null) }
+    var renameText by remember { mutableStateOf("") }
+
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -184,6 +191,72 @@ fun FastScanApp() {
         return
     }
 
+    if (showCropScreen && capturedPages.isNotEmpty()) {
+        CropScreen(
+            imageBytes = capturedPages.last(),
+            initialQuad = detectedQuad,
+            onCancel = { showCropScreen = false },
+            onApply = { quad ->
+                showCropScreen = false
+                detectedQuad = quad
+                val raw = capturedPages.last()
+                isProcessing = true
+                ioExecutor.execute {
+                    previewBytes = FastScanNative.scanImageWithQuad(
+                        raw, quad, currentFilter, currentRotate, activeHd, jpegQuality
+                    ) ?: raw
+                    isProcessing = false
+                }
+            }
+        )
+        return
+    }
+
+    if (showPrivacyScreen && previewBytes != null) {
+        PrivacyToolScreen(
+            imageBytes = previewBytes!!,
+            onCancel = { showPrivacyScreen = false },
+            onApplyRect = { x, y, w, h, mode ->
+                showPrivacyScreen = false
+                val src = previewBytes ?: return@PrivacyToolScreen
+                isProcessing = true
+                ioExecutor.execute {
+                    val out = FastScanNative.applyPrivacyRect(
+                        src, x, y, w, h, mode, 18, jpegQuality
+                    )
+                    if (out != null) {
+                        previewBytes = out
+                        capturedPages = capturedPages.dropLast(1) + out
+                    }
+                    isProcessing = false
+                }
+            }
+        )
+        return
+    }
+
+    if (showSignatureScreen && previewBytes != null) {
+        SignatureScreen(
+            onCancel = { showSignatureScreen = false },
+            onConfirmPng = { sigPng ->
+                showSignatureScreen = false
+                val src = previewBytes ?: return@SignatureScreen
+                isProcessing = true
+                ioExecutor.execute {
+                    val out = FastScanNative.stampSignatureOnJpeg(
+                        src, sigPng, 0.56f, 0.78f, 0.95f, jpegQuality
+                    )
+                    if (out != null) {
+                        previewBytes = out
+                        capturedPages = capturedPages.dropLast(1) + out
+                    }
+                    isProcessing = false
+                }
+            }
+        )
+        return
+    }
+
     if (previewBytes != null) {
         EditPreviewScreen(
             imageBytes = previewBytes!!,
@@ -192,6 +265,16 @@ fun FastScanApp() {
             rotateDeg = currentRotate,
             hdEnabled = activeHd,
             isProcessing = isProcessing,
+            onCropClick = {
+                val raw = capturedPages.lastOrNull() ?: return@EditPreviewScreen
+                ioExecutor.execute {
+                    val q = FastScanNative.detectDocumentQuad(raw)
+                    if (q != null && q.size == 8) detectedQuad = q
+                    showCropScreen = true
+                }
+            },
+            onPrivacyClick = { showPrivacyScreen = true },
+            onSignClick = { showSignatureScreen = true },
             onFilterChange = { newFilter ->
                 currentFilter = newFilter
                 val raw = capturedPages.lastOrNull() ?: return@EditPreviewScreen
@@ -350,6 +433,10 @@ fun FastScanApp() {
                     searchQuery = searchQuery,
                     onSearchChange = { searchQuery = it },
                     onShare = { file -> sharePdf(context, file) },
+                    onRename = { file ->
+                        renameTarget = file
+                        renameText = file.nameWithoutExtension
+                    },
                     onDelete = { file ->
                         file.delete()
                         docs = loadDocs(scansDir)
@@ -370,6 +457,36 @@ fun FastScanApp() {
             }
         }
     }
+
+    if (renameTarget != null) {
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Rename Document") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true,
+                    label = { Text("File name") }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = renameTarget
+                    val clean = renameText.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    if (target != null && clean.isNotEmpty()) {
+                        val dest = File(scansDir, "$clean.pdf")
+                        if (!dest.exists()) target.renameTo(dest)
+                        docs = loadDocs(scansDir)
+                    }
+                    renameTarget = null
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -378,6 +495,7 @@ private fun HomeScreen(
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     onShare: (File) -> Unit,
+    onRename: (File) -> Unit,
     onDelete: (File) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
@@ -422,6 +540,9 @@ private fun HomeScreen(
                             Column(Modifier.weight(1f)) {
                                 Text(file.name, fontWeight = FontWeight.SemiBold, maxLines = 1)
                                 Text("${file.length() / 1024} KB • PDF", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
+                            }
+                            IconButton(onClick = { onRename(file) }) {
+                                Icon(Icons.Default.Edit, contentDescription = "Rename", tint = Color.Gray)
                             }
                             IconButton(onClick = { onShare(file) }) {
                                 Icon(Icons.Default.Share, contentDescription = "Share")
@@ -515,7 +636,17 @@ private fun SettingsScreen(
         }
         Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(14.dp)) {
             Column(Modifier.padding(16.dp)) {
-                Text("PDF JPEG Quality: $jpegQuality%", fontWeight = FontWeight.Medium)
+                Text("PDF Compression: $jpegQuality%", fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(52 to "Compact", 78 to "Balanced", 90 to "High").forEach { (q, label) ->
+                        FilterChip(
+                            selected = jpegQuality == q,
+                            onClick = { onQualityChange(q) },
+                            label = { Text(label) }
+                        )
+                    }
+                }
                 Slider(
                     value = jpegQuality.toFloat(),
                     onValueChange = { onQualityChange(it.toInt()) },
@@ -624,6 +755,9 @@ private fun EditPreviewScreen(
     rotateDeg: Int,
     hdEnabled: Boolean,
     isProcessing: Boolean,
+    onCropClick: () -> Unit,
+    onPrivacyClick: () -> Unit,
+    onSignClick: () -> Unit,
     onFilterChange: (Int) -> Unit,
     onRotate: () -> Unit,
     onToggleHd: () -> Unit,
@@ -681,6 +815,21 @@ private fun EditPreviewScreen(
                         label = { Text(label) }
                     )
                 }
+                AssistChip(
+                    onClick = onCropClick,
+                    label = { Text("Crop") },
+                    leadingIcon = { Icon(Icons.Default.Crop, null, Modifier.size(18.dp)) }
+                )
+                AssistChip(
+                    onClick = onPrivacyClick,
+                    label = { Text("Redact") },
+                    leadingIcon = { Icon(Icons.Default.BlurOn, null, Modifier.size(18.dp)) }
+                )
+                AssistChip(
+                    onClick = onSignClick,
+                    label = { Text("Sign") },
+                    leadingIcon = { Icon(Icons.Default.Draw, null, Modifier.size(18.dp)) }
+                )
                 AssistChip(
                     onClick = onAddPage,
                     label = { Text("+ Page") },
