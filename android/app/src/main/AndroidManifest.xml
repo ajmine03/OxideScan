@@ -7,7 +7,9 @@
     <!-- Zero internet permission = guaranteed offline-first, zero ads, zero tracking -->
     <application
         android:allowBackup="true"
-        android:label="FastScan"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="OxideScan"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity

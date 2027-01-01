@@ -62,9 +62,9 @@ import java.util.*
 import java.util.concurrent.Executors
 import kotlin.math.max
 
-private val TealPrimary = Color(0xFF0F766E)
-private val TealContainer = Color(0xFFCCFBF1)
-private val SurfaceBg = Color(0xFFF6F8F8)
+private val OxidePrimary = Color(0xFFD96B27)
+private val OxideContainer = Color(0xFFFFEDE1)
+private val SurfaceBg = Color(0xFFF6F7F9)
 
 enum class AppTab { HOME, TOOLS, SETTINGS }
 enum class ScanMode(val label: String) {
@@ -99,9 +99,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
-                    primary = TealPrimary,
+                    primary = OxidePrimary,
                     onPrimary = Color.White,
-                    primaryContainer = TealContainer,
+                    primaryContainer = OxideContainer,
                     background = SurfaceBg,
                     surface = Color.White
                 )
@@ -429,7 +429,7 @@ fun FastScanApp() {
                         } else paths
                     } else paths
 
-                    val outPdf = File(currentDir, "FastScan_$stamp.pdf")
+                    val outPdf = File(currentDir, "OxideScan_$stamp.pdf")
                     val err = FastScanNative.exportImagesToPdf(
                         finalPaths.toTypedArray(), outPdf.absolutePath, jpegQuality
                     )
@@ -460,7 +460,7 @@ fun FastScanApp() {
                 title = {
                     Text(
                         when (activeTab) {
-                            AppTab.HOME -> activeFolder ?: "FastScan"
+                            AppTab.HOME -> activeFolder ?: "OxideScan"
                             AppTab.TOOLS -> "All Tools (Free)"
                             AppTab.SETTINGS -> "Settings"
                         },
@@ -496,7 +496,7 @@ fun FastScanApp() {
         floatingActionButton = {
             FloatingActionButton(
                 onClick = { openCamera(ScanMode.SINGLE, defaultFilter, false) },
-                containerColor = TealPrimary,
+                containerColor = OxidePrimary,
                 contentColor = Color.White,
                 shape = CircleShape
             ) {
@@ -735,7 +735,7 @@ private fun HomeScreen(
                     Icon(
                         Icons.Default.DocumentScanner,
                         contentDescription = null,
-                        tint = TealPrimary.copy(alpha = 0.5f),
+                        tint = OxidePrimary.copy(alpha = 0.5f),
                         modifier = Modifier.size(64.dp)
                     )
                     Spacer(Modifier.height(8.dp))
@@ -757,10 +757,10 @@ private fun HomeScreen(
                         Column(Modifier.padding(12.dp)) {
                             Box(
                                 Modifier.fillMaxWidth().height(72.dp)
-                                    .clip(RoundedCornerShape(10.dp)).background(TealContainer),
+                                    .clip(RoundedCornerShape(10.dp)).background(OxideContainer),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.PictureAsPdf, null, tint = TealPrimary, modifier = Modifier.size(34.dp))
+                                Icon(Icons.Default.PictureAsPdf, null, tint = OxidePrimary, modifier = Modifier.size(34.dp))
                             }
                             Spacer(Modifier.height(8.dp))
                             Text(file.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -792,7 +792,7 @@ private fun HomeScreen(
                             modifier = Modifier.padding(14.dp).fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Default.PictureAsPdf, null, tint = TealPrimary, modifier = Modifier.size(36.dp))
+                            Icon(Icons.Default.PictureAsPdf, null, tint = OxidePrimary, modifier = Modifier.size(36.dp))
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(file.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -847,10 +847,10 @@ private fun ToolsScreen(
             ) {
                 Column(Modifier.padding(16.dp)) {
                     Box(
-                        modifier = Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)).background(TealContainer),
+                        modifier = Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)).background(OxideContainer),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(tool.icon, null, tint = TealPrimary)
+                        Icon(tool.icon, null, tint = OxidePrimary)
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(tool.title, fontWeight = FontWeight.SemiBold)
@@ -871,12 +871,12 @@ private fun SettingsScreen(
     onAutoCropChange: (Boolean) -> Unit
 ) {
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Card(colors = CardDefaults.cardColors(containerColor = TealContainer), shape = RoundedCornerShape(14.dp)) {
+        Card(colors = CardDefaults.cardColors(containerColor = OxideContainer), shape = RoundedCornerShape(14.dp)) {
             Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.VerifiedUser, null, tint = TealPrimary)
+                Icon(Icons.Default.VerifiedUser, null, tint = OxidePrimary)
                 Spacer(Modifier.width(12.dp))
                 Column {
-                    Text("100% Offline & Ad-Free", fontWeight = FontWeight.Bold, color = TealPrimary)
+                    Text("100% Offline & Ad-Free", fontWeight = FontWeight.Bold, color = OxidePrimary)
                     Text("No INTERNET permission • Zero trackers • Rust core", style = MaterialTheme.typography.bodySmall)
                 }
             }
@@ -1007,7 +1007,7 @@ private fun CameraScanScreen(
                 },
             contentAlignment = Alignment.Center
         ) {
-            Box(Modifier.size(58.dp).clip(CircleShape).background(TealPrimary))
+            Box(Modifier.size(58.dp).clip(CircleShape).background(OxidePrimary))
         }
     }
 }
@@ -1053,7 +1053,7 @@ private fun EditPreviewScreen(
                     }
                     IconButton(onClick = onRotate) { Icon(Icons.Default.RotateRight, "Rotate") }
                     IconButton(onClick = onToggleHd) {
-                        Icon(Icons.Default.AutoAwesome, "HD", tint = if (hdEnabled) TealPrimary else Color.Gray)
+                        Icon(Icons.Default.AutoAwesome, "HD", tint = if (hdEnabled) OxidePrimary else Color.Gray)
                     }
                     TextButton(onClick = onSavePdf, enabled = !isProcessing) {
                         Text("Save PDF", fontWeight = FontWeight.Bold)
@@ -1072,7 +1072,7 @@ private fun EditPreviewScreen(
                         contentScale = ContentScale.Fit
                     )
                 }
-                if (isProcessing) CircularProgressIndicator(color = TealContainer)
+                if (isProcessing) CircularProgressIndicator(color = OxideContainer)
             }
             Row(
                 Modifier.fillMaxWidth().background(Color.White).horizontalScroll(rememberScrollState()).padding(12.dp),

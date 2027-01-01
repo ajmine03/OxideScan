@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "FastScan"
+rootProject.name = "OxideScan"
 include(":app")

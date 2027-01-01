@@ -131,11 +131,11 @@ fun CropScreen(
                             lineTo(pts[3].x, pts[3].y)
                             close()
                         }
-                        drawPath(path, color = Color(0xFF14B8A6).copy(alpha = 0.2f))
-                        drawPath(path, color = Color(0xFF14B8A6), style = Stroke(width = 6f))
+                        drawPath(path, color = Color(0xFFF28D49).copy(alpha = 0.22f))
+                        drawPath(path, color = Color(0xFFF28D49), style = Stroke(width = 6f))
                         pts.forEach { p ->
                             drawCircle(Color.White, radius = 22f, center = p)
-                            drawCircle(Color(0xFF0F766E), radius = 14f, center = p)
+                            drawCircle(Color(0xFFD96B27), radius = 14f, center = p)
                         }
                     }
                 }
