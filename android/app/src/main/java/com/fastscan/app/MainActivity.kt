@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,6 +24,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -141,11 +143,13 @@ fun FastScanApp() {
     var activeMode by remember { mutableStateOf(ScanMode.SINGLE) }
     var activeHd by remember { mutableStateOf(false) }
 
-    // Per-page editing state
+    // Per-page editing state + cached rendered previews for scrollable PDF preview
     var pages by remember { mutableStateOf<List<ScanPage>>(emptyList()) }
+    var pagePreviews by remember { mutableStateOf<List<ByteArray?>>(emptyList()) }
     var currentPageIdx by remember { mutableIntStateOf(0) }
     var previewBytes by remember { mutableStateOf<ByteArray?>(null) }
     var isProcessing by remember { mutableStateOf(false) }
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
     var showCropScreen by remember { mutableStateOf(false) }
     var detectedQuad by remember {
@@ -160,32 +164,43 @@ fun FastScanApp() {
     var showMergeDialog by remember { mutableStateOf(false) }
     var selectedForMerge by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    fun renderPreviewAsync(page: ScanPage) {
+    fun renderPagePreview(page: ScanPage): ByteArray {
+        return if (page.bakedOverride != null) {
+            page.bakedOverride
+        } else if (page.manualQuad != null) {
+            FastScanNative.scanImageWithQuad(
+                page.previewSourceBytes,
+                page.manualQuad,
+                page.filter,
+                page.rotateDeg,
+                page.hd,
+                80
+            )
+        } else {
+            FastScanNative.scanImageToJpeg(
+                page.previewSourceBytes,
+                autoCrop,
+                page.filter,
+                page.rotateDeg,
+                page.hd,
+                80
+            )
+        } ?: page.previewSourceBytes
+    }
+
+    fun renderPreviewAsync(page: ScanPage, idx: Int = currentPageIdx) {
         isProcessing = true
         ioExecutor.execute {
-            val out = if (page.bakedOverride != null) {
-                page.bakedOverride
-            } else if (page.manualQuad != null) {
-                FastScanNative.scanImageWithQuad(
-                    page.previewSourceBytes,
-                    page.manualQuad,
-                    page.filter,
-                    page.rotateDeg,
-                    page.hd,
-                    80
-                )
-            } else {
-                FastScanNative.scanImageToJpeg(
-                    page.previewSourceBytes,
-                    autoCrop,
-                    page.filter,
-                    page.rotateDeg,
-                    page.hd,
-                    80
-                )
-            } ?: page.previewSourceBytes
+            val out = try {
+                renderPagePreview(page)
+            } catch (_: Throwable) {
+                page.previewSourceBytes
+            }
             runOnMain {
-                previewBytes = out
+                if (idx in pagePreviews.indices) {
+                    pagePreviews = pagePreviews.toMutableList().also { it[idx] = out }
+                }
+                if (idx == currentPageIdx) previewBytes = out
                 isProcessing = false
             }
         }
@@ -195,7 +210,37 @@ fun FastScanApp() {
         if (currentPageIdx !in pages.indices) return
         val updated = transform(pages[currentPageIdx])
         pages = pages.toMutableList().also { it[currentPageIdx] = updated }
-        renderPreviewAsync(updated)
+        renderPreviewAsync(updated, currentPageIdx)
+    }
+
+    // Back button navigation (prevents closing app unexpectedly; double-tap to exit on Home)
+    BackHandler {
+        when {
+            showCropScreen -> showCropScreen = false
+            showPrivacyScreen -> showPrivacyScreen = false
+            showSignatureScreen -> showSignatureScreen = false
+            showCamera -> showCamera = false
+            renameTarget != null -> renameTarget = null
+            showNewFolderDialog -> showNewFolderDialog = false
+            showMergeDialog -> showMergeDialog = false
+            previewBytes != null -> {
+                pages = emptyList()
+                pagePreviews = emptyList()
+                currentPageIdx = 0
+                previewBytes = null
+            }
+            activeTab == AppTab.HOME && activeFolder != null -> activeFolder = null
+            activeTab != AppTab.HOME -> activeTab = AppTab.HOME
+            else -> {
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressMs < 2000L) {
+                    (context as? ComponentActivity)?.finish()
+                } else {
+                    lastBackPressMs = now
+                    Toast.makeText(context, "Press back again to exit", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -233,11 +278,16 @@ fun FastScanApp() {
                     )
                 }
                 if (imported.isNotEmpty()) {
+                    val renderedAll = imported.map { p ->
+                        try { renderPagePreview(p) } catch (_: Throwable) { p.previewSourceBytes }
+                    }
                     val lastIdx = imported.lastIndex
                     runOnMain {
                         pages = imported
+                        pagePreviews = renderedAll
                         currentPageIdx = lastIdx
-                        renderPreviewAsync(imported[lastIdx])
+                        previewBytes = renderedAll[lastIdx]
+                        isProcessing = false
                     }
                 } else {
                     runOnMain { isProcessing = false }
@@ -267,10 +317,13 @@ fun FastScanApp() {
                         filter = defaultFilter,
                         hd = activeHd
                     )
+                    val rendered = try { renderPagePreview(page) } catch (_: Throwable) { page.previewSourceBytes }
                     runOnMain {
                         pages = pages + page
+                        pagePreviews = pagePreviews + rendered
                         currentPageIdx = pages.lastIndex
-                        renderPreviewAsync(page)
+                        previewBytes = rendered
+                        isProcessing = false
                     }
                 }
             }
@@ -310,6 +363,9 @@ fun FastScanApp() {
                             pages = pages.toMutableList().also {
                                 it[currentPageIdx] = it[currentPageIdx].copy(bakedOverride = out)
                             }
+                            pagePreviews = pagePreviews.toMutableList().also {
+                                if (currentPageIdx in it.indices) it[currentPageIdx] = out
+                            }
                         }
                         isProcessing = false
                     }
@@ -334,6 +390,9 @@ fun FastScanApp() {
                             pages = pages.toMutableList().also {
                                 it[currentPageIdx] = it[currentPageIdx].copy(bakedOverride = out)
                             }
+                            pagePreviews = pagePreviews.toMutableList().also {
+                                if (currentPageIdx in it.indices) it[currentPageIdx] = out
+                            }
                         }
                         isProcessing = false
                     }
@@ -345,6 +404,7 @@ fun FastScanApp() {
 
     if (previewBytes != null && activePage != null) {
         EditPreviewScreen(
+            pagePreviews = pagePreviews,
             imageBytes = previewBytes!!,
             pageIndex = currentPageIdx,
             pageCount = pages.size,
@@ -352,16 +412,29 @@ fun FastScanApp() {
             rotateDeg = activePage.rotateDeg,
             hdEnabled = activePage.hd,
             isProcessing = isProcessing,
+            onSelectPage = { idx ->
+                if (idx in pages.indices) {
+                    currentPageIdx = idx
+                    val cached = pagePreviews.getOrNull(idx)
+                    if (cached != null) {
+                        previewBytes = cached
+                    } else {
+                        renderPreviewAsync(pages[idx], idx)
+                    }
+                }
+            },
             onPrevPage = {
                 if (currentPageIdx > 0) {
                     currentPageIdx -= 1
-                    renderPreviewAsync(pages[currentPageIdx])
+                    val cached = pagePreviews.getOrNull(currentPageIdx)
+                    if (cached != null) previewBytes = cached else renderPreviewAsync(pages[currentPageIdx], currentPageIdx)
                 }
             },
             onNextPage = {
                 if (currentPageIdx < pages.lastIndex) {
                     currentPageIdx += 1
-                    renderPreviewAsync(pages[currentPageIdx])
+                    val cached = pagePreviews.getOrNull(currentPageIdx)
+                    if (cached != null) previewBytes = cached else renderPreviewAsync(pages[currentPageIdx], currentPageIdx)
                 }
             },
             onCropClick = {
@@ -387,6 +460,7 @@ fun FastScanApp() {
             onAddPage = { showCamera = true },
             onDiscard = {
                 pages = emptyList()
+                pagePreviews = emptyList()
                 currentPageIdx = 0
                 previewBytes = null
             },
@@ -396,56 +470,66 @@ fun FastScanApp() {
                 ioExecutor.execute {
                     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                     val tmpDir = File(context.cacheDir, "tmp_$stamp").apply { mkdirs() }
-                    val paths = mutableListOf<String>()
-
-                    if (activeMode == ScanMode.ID_CARD && snapshot.size >= 2) {
-                        val a4 = FastScanNative.composeIdCardA4(
-                            snapshot[0].bakedOverride ?: snapshot[0].rawBytes,
-                            snapshot[1].bakedOverride ?: snapshot[1].rawBytes,
-                            jpegQuality
-                        )
-                        if (a4 != null) {
-                            paths.add(File(tmpDir, "id_a4.jpg").apply { writeBytes(a4) }.absolutePath)
-                        }
-                    } else {
-                        snapshot.forEachIndexed { idx, p ->
-                            val proc = p.bakedOverride ?: if (p.manualQuad != null) {
-                                FastScanNative.scanImageWithQuad(
-                                    p.rawBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                )
-                            } else {
-                                FastScanNative.scanImageToJpeg(
-                                    p.rawBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                )
-                            } ?: p.rawBytes
-                            paths.add(File(tmpDir, "p_$idx.jpg").apply { writeBytes(proc) }.absolutePath)
-                        }
-                    }
-
-                    val finalPaths = if (activeMode == ScanMode.COLLAGE && paths.size >= 2) {
-                        val col = FastScanNative.composeCollageToJpeg(paths.toTypedArray(), 2, jpegQuality)
-                        if (col != null) {
-                            listOf(File(tmpDir, "collage.jpg").apply { writeBytes(col) }.absolutePath)
-                        } else paths
-                    } else paths
-
+                    var err = ""
                     val outPdf = File(currentDir, "OxideScan_$stamp.pdf")
-                    val err = FastScanNative.exportImagesToPdf(
-                        finalPaths.toTypedArray(), outPdf.absolutePath, jpegQuality
-                    )
-                    tmpDir.deleteRecursively()
+                    try {
+                        currentDir.mkdirs()
+                        val paths = mutableListOf<String>()
+
+                        if (activeMode == ScanMode.ID_CARD && snapshot.size >= 2) {
+                            val a4 = FastScanNative.composeIdCardA4(
+                                snapshot[0].bakedOverride ?: snapshot[0].rawBytes,
+                                snapshot[1].bakedOverride ?: snapshot[1].rawBytes,
+                                jpegQuality
+                            ) ?: throw IllegalStateException("ID card compose returned null")
+                            paths.add(File(tmpDir, "id_a4.jpg").apply { writeBytes(a4) }.absolutePath)
+                        } else {
+                            snapshot.forEachIndexed { idx, p ->
+                                val proc = p.bakedOverride ?: if (p.manualQuad != null) {
+                                    FastScanNative.scanImageWithQuad(
+                                        p.rawBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                    )
+                                } else {
+                                    FastScanNative.scanImageToJpeg(
+                                        p.rawBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                    )
+                                } ?: p.previewSourceBytes
+                                paths.add(File(tmpDir, "p_$idx.jpg").apply { writeBytes(proc) }.absolutePath)
+                            }
+                        }
+
+                        val finalPaths = if (activeMode == ScanMode.COLLAGE && paths.size >= 2) {
+                            val col = FastScanNative.composeCollageToJpeg(paths.toTypedArray(), 2, jpegQuality)
+                            if (col != null) {
+                                listOf(File(tmpDir, "collage.jpg").apply { writeBytes(col) }.absolutePath)
+                            } else paths
+                        } else paths
+
+                        err = FastScanNative.exportImagesToPdf(
+                            finalPaths.toTypedArray(), outPdf.absolutePath, jpegQuality
+                        )
+                        if (err.isEmpty() && (!outPdf.exists() || outPdf.length() == 0L)) {
+                            err = "PDF file was not written"
+                        }
+                    } catch (t: Throwable) {
+                        err = t.message ?: t.javaClass.simpleName
+                    } finally {
+                        tmpDir.deleteRecursively()
+                    }
 
                     val refreshed = loadDocs(currentDir)
                     runOnMain {
                         isProcessing = false
-                        pages = emptyList()
-                        currentPageIdx = 0
-                        previewBytes = null
                         docs = refreshed
                         if (err.isEmpty()) {
-                            Toast.makeText(context, "Saved ${outPdf.name}", Toast.LENGTH_SHORT).show()
+                            pages = emptyList()
+                            pagePreviews = emptyList()
+                            currentPageIdx = 0
+                            previewBytes = null
+                            activeTab = AppTab.HOME
+                            Toast.makeText(context, "Saved ${outPdf.name} (${outPdf.length() / 1024} KB)", Toast.LENGTH_SHORT).show()
                         } else {
-                            Toast.makeText(context, "Error: $err", Toast.LENGTH_LONG).show()
+                            Toast.makeText(context, "PDF Save Failed: $err", Toast.LENGTH_LONG).show()
                         }
                     }
                 }
@@ -1015,6 +1099,7 @@ private fun CameraScanScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun EditPreviewScreen(
+    pagePreviews: List<ByteArray?>,
     imageBytes: ByteArray,
     pageIndex: Int,
     pageCount: Int,
@@ -1022,6 +1107,7 @@ private fun EditPreviewScreen(
     rotateDeg: Int,
     hdEnabled: Boolean,
     isProcessing: Boolean,
+    onSelectPage: (Int) -> Unit,
     onPrevPage: () -> Unit,
     onNextPage: () -> Unit,
     onCropClick: () -> Unit,
@@ -1034,7 +1120,6 @@ private fun EditPreviewScreen(
     onDiscard: () -> Unit,
     onSavePdf: () -> Unit
 ) {
-    val bitmap = remember(imageBytes) { BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size) }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -1043,14 +1128,6 @@ private fun EditPreviewScreen(
                     IconButton(onClick = onDiscard) { Icon(Icons.Default.Close, "Discard") }
                 },
                 actions = {
-                    if (pageCount > 1) {
-                        IconButton(onClick = onPrevPage, enabled = pageIndex > 0) {
-                            Icon(Icons.Default.ChevronLeft, "Previous page")
-                        }
-                        IconButton(onClick = onNextPage, enabled = pageIndex < pageCount - 1) {
-                            Icon(Icons.Default.ChevronRight, "Next page")
-                        }
-                    }
                     IconButton(onClick = onRotate) { Icon(Icons.Default.RotateRight, "Rotate") }
                     IconButton(onClick = onToggleHd) {
                         Icon(Icons.Default.AutoAwesome, "HD", tint = if (hdEnabled) OxidePrimary else Color.Gray)
@@ -1062,17 +1139,62 @@ private fun EditPreviewScreen(
             )
         }
     ) { padding ->
-        Column(Modifier.padding(padding).fillMaxSize().background(Color(0xFF111827))) {
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                if (bitmap != null) {
-                    Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "Scan preview",
-                        modifier = Modifier.fillMaxSize().padding(12.dp),
-                        contentScale = ContentScale.Fit
-                    )
+        Column(Modifier.padding(padding).fillMaxSize().background(Color(0xFF1A2026))) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                val displayList = if (pagePreviews.isNotEmpty()) pagePreviews else listOf(imageBytes)
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(vertical = 12.dp)
+                ) {
+                    items(displayList.size) { idx ->
+                        val bytes = if (idx == pageIndex) imageBytes else displayList[idx]
+                        val bmp = remember(bytes) {
+                            bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                        }
+                        val isSelected = idx == pageIndex
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.White)
+                                .border(
+                                    width = if (isSelected) 3.dp else 1.dp,
+                                    color = if (isSelected) OxidePrimary else Color(0xFF334155),
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .clickable { onSelectPage(idx) }
+                        ) {
+                            Text(
+                                text = "Page ${idx + 1}" + if (isSelected) " (Selected)" else "",
+                                color = if (isSelected) OxidePrimary else Color.DarkGray,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = "Page ${idx + 1}",
+                                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                    contentScale = ContentScale.FillWidth
+                                )
+                            } else {
+                                Box(Modifier.fillMaxWidth().height(200.dp), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(color = OxidePrimary)
+                                }
+                            }
+                        }
+                    }
                 }
-                if (isProcessing) CircularProgressIndicator(color = OxideContainer)
+                if (isProcessing) {
+                    Box(
+                        Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.25f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = OxidePrimary)
+                    }
+                }
             }
             Row(
                 Modifier.fillMaxWidth().background(Color.White).horizontalScroll(rememberScrollState()).padding(12.dp),
