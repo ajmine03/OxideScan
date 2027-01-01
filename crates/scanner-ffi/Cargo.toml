@@ -1,0 +1,15 @@
+[package]
+name = "scanner-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "scanner_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+scanner-core = { path = "../scanner-core" }
+pdf-core = { path = "../pdf-core" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+jni = "0.21"

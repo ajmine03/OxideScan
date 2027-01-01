@@ -4,6 +4,7 @@ members = [
     "crates/scanner-core",
     "crates/pdf-core",
     "crates/scanner-cli",
+    "crates/scanner-ffi",
 ]
 
 [workspace.package]
