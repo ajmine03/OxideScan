@@ -112,9 +112,9 @@ fn adaptive_bw(img: &RgbImage, sensitivity: f32) -> RgbImage {
     RgbImage::from_raw(img.width(), img.height(), dst).expect("valid dimensions")
 }
 
-/// Local shadow removal + background whitening (classic scanner "Magic Color").
-/// Turns gray/shadowed paper and faint bleed-through cleanly white while keeping
-/// text and handwritten ink sharp and dark.
+/// Local shadow removal + background whitening (scanner "Magic Color").
+/// Keeps fine text, thin diagram lines, and colored logos rich and readable
+/// while turning shadowed/gray paper cleanly white.
 fn magic_color(img: &RgbImage) -> RgbImage {
     let w = img.width() as usize;
     let h = img.height() as usize;
@@ -130,18 +130,19 @@ fn magic_color(img: &RgbImage) -> RgbImage {
             let in_row = &src[y * row_bytes..(y + 1) * row_bytes];
             for x in 0..w {
                 let idx = x * 3;
-                let mean = box_mean(&sat, stride, w, h, x, y, radius).max(24.0);
-                // Normalize against local paper brightness (division illumination flattening)
-                let gain = (250.0 / mean).clamp(0.85, 2.8);
+                let mean = box_mean(&sat, stride, w, h, x, y, radius).max(28.0);
+                // Estimate local paper brightness slightly above the window mean so
+                // dark text doesn't pull the denominator down and wash out thin ink.
+                let paper_ref = (mean * 1.06).min(255.0);
                 for c in 0..3 {
-                    let v = in_row[idx + c] as f32 * gain;
-                    // Push near-paper pixels & faint back-page bleed-through cleanly to pure white
-                    let cleaned = if v >= 218.0 {
+                    let ratio = (in_row[idx + c] as f32 / paper_ref).clamp(0.0, 1.2);
+                    // Only pure bright paper becomes 255; ink strokes are darkened via gamma curve
+                    let cleaned = if ratio >= 0.96 {
                         255.0
                     } else {
-                        ((v - 135.0) * 1.48 + 140.0).clamp(0.0, 255.0)
+                        (ratio / 0.96).powf(2.1) * 255.0
                     };
-                    out_row[idx + c] = cleaned.round() as u8;
+                    out_row[idx + c] = cleaned.round().clamp(0.0, 255.0) as u8;
                 }
             }
         });

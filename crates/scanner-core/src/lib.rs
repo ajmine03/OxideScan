@@ -213,4 +213,19 @@ mod tests {
         assert!(q.br.y > 410.0 && q.br.y < 460.0);
         assert!(q.tl.x > 35.0 && q.tl.x < 80.0);
     }
+
+    #[test]
+    fn magic_color_keeps_fine_gray_ink_readable_while_whitening_paper() {
+        let mut img = RgbImage::from_pixel(120, 120, Rgb([210, 210, 210]));
+        // Draw a fine gray printed line (similar to thin circuit/text ink)
+        for y in 40..80 {
+            img.put_pixel(60, y, Rgb([145, 145, 145]));
+            img.put_pixel(61, y, Rgb([145, 145, 145]));
+        }
+        let mc = apply_filter(&img, FilterMode::MagicColor);
+        let bg = mc.get_pixel(10, 10).0[0];
+        let ink = mc.get_pixel(60, 60).0[0];
+        assert!(bg >= 245, "expected bright paper, got {bg}");
+        assert!(ink <= 150, "expected readable dark ink, got {ink}");
+    }
 }
