@@ -3,8 +3,13 @@ package com.fastscan.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -43,22 +48,41 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.fastscan.app.native.FastScanNative
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.Executors
+import kotlin.math.max
 
 private val TealPrimary = Color(0xFF0F766E)
 private val TealContainer = Color(0xFFCCFBF1)
 private val SurfaceBg = Color(0xFFF6F8F8)
 
 enum class AppTab { HOME, TOOLS, SETTINGS }
-enum class ScanMode(val label: String) { SINGLE("Single"), BATCH("Batch"), ID_CARD("ID Card"), COLLAGE("Collage") }
+enum class ScanMode(val label: String) {
+    SINGLE("Single"),
+    BATCH("Batch"),
+    ID_CARD("ID Card"),
+    COLLAGE("Collage")
+}
+
+data class ScanPage(
+    val rawBytes: ByteArray,
+    val previewSourceBytes: ByteArray,
+    val filter: Int,
+    val rotateDeg: Int = 0,
+    val hd: Boolean = false,
+    val manualQuad: FloatArray? = null,
+    val bakedOverride: ByteArray? = null
+)
 
 data class ToolItem(
     val title: String,
@@ -92,34 +116,85 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun FastScanApp() {
     val context = LocalContext.current
-    val scansDir = remember { File(context.filesDir, "scans").apply { mkdirs() } }
+    val rootScansDir = remember { File(context.filesDir, "scans").apply { mkdirs() } }
     val ioExecutor = remember { Executors.newSingleThreadExecutor() }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val runOnMain: (() -> Unit) -> Unit = { block -> mainHandler.post(block) }
 
     var activeTab by remember { mutableStateOf(AppTab.HOME) }
     var searchQuery by remember { mutableStateOf("") }
-    var docs by remember { mutableStateOf(loadDocs(scansDir)) }
+    var isGridView by remember { mutableStateOf(false) }
+
+    var activeFolder by remember { mutableStateOf<String?>(null) }
+    var folders by remember { mutableStateOf(loadFolders(rootScansDir)) }
+    val currentDir = remember(activeFolder) {
+        if (activeFolder == null) rootScansDir else File(rootScansDir, activeFolder!!).apply { mkdirs() }
+    }
+    var docs by remember { mutableStateOf(loadDocs(currentDir)) }
+    LaunchedEffect(currentDir) { docs = loadDocs(currentDir) }
 
     var defaultFilter by remember { mutableIntStateOf(FastScanNative.FILTER_BW) }
-    var jpegQuality by remember { mutableIntStateOf(82) }
+    var jpegQuality by remember { mutableIntStateOf(78) }
     var autoCrop by remember { mutableStateOf(true) }
 
     var showCamera by remember { mutableStateOf(false) }
     var activeMode by remember { mutableStateOf(ScanMode.SINGLE) }
     var activeHd by remember { mutableStateOf(false) }
 
-    // Active editing session (raw JPEG bytes -> live Rust preview)
-    var capturedPages by remember { mutableStateOf<List<ByteArray>>(emptyList()) }
+    // Per-page editing state
+    var pages by remember { mutableStateOf<List<ScanPage>>(emptyList()) }
+    var currentPageIdx by remember { mutableIntStateOf(0) }
     var previewBytes by remember { mutableStateOf<ByteArray?>(null) }
-    var currentFilter by remember { mutableIntStateOf(defaultFilter) }
-    var currentRotate by remember { mutableIntStateOf(0) }
     var isProcessing by remember { mutableStateOf(false) }
 
     var showCropScreen by remember { mutableStateOf(false) }
-    var detectedQuad by remember { mutableStateOf(floatArrayOf(0.05f, 0.05f, 0.95f, 0.05f, 0.95f, 0.95f, 0.05f, 0.95f)) }
+    var detectedQuad by remember {
+        mutableStateOf(floatArrayOf(0.05f, 0.05f, 0.95f, 0.05f, 0.95f, 0.95f, 0.05f, 0.95f))
+    }
     var showPrivacyScreen by remember { mutableStateOf(false) }
     var showSignatureScreen by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<File?>(null) }
     var renameText by remember { mutableStateOf("") }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+
+    fun renderPreviewAsync(page: ScanPage) {
+        isProcessing = true
+        ioExecutor.execute {
+            val out = if (page.bakedOverride != null) {
+                page.bakedOverride
+            } else if (page.manualQuad != null) {
+                FastScanNative.scanImageWithQuad(
+                    page.previewSourceBytes,
+                    page.manualQuad,
+                    page.filter,
+                    page.rotateDeg,
+                    page.hd,
+                    80
+                )
+            } else {
+                FastScanNative.scanImageToJpeg(
+                    page.previewSourceBytes,
+                    autoCrop,
+                    page.filter,
+                    page.rotateDeg,
+                    page.hd,
+                    80
+                )
+            } ?: page.previewSourceBytes
+            runOnMain {
+                previewBytes = out
+                isProcessing = false
+            }
+        }
+    }
+
+    fun updateCurrentPage(transform: (ScanPage) -> ScanPage) {
+        if (currentPageIdx !in pages.indices) return
+        val updated = transform(pages[currentPageIdx])
+        pages = pages.toMutableList().also { it[currentPageIdx] = updated }
+        renderPreviewAsync(updated)
+    }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -130,9 +205,8 @@ fun FastScanApp() {
 
     val openCamera: (ScanMode, Int, Boolean) -> Unit = { mode, filter, hd ->
         activeMode = mode
-        currentFilter = filter
+        defaultFilter = filter
         activeHd = hd
-        currentRotate = 0
         val granted = ContextCompat.checkSelfPermission(
             context, Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
@@ -140,26 +214,32 @@ fun FastScanApp() {
         else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
     }
 
-    // Import from gallery
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetMultipleContents()
     ) { uris ->
         if (uris.isNotEmpty()) {
             isProcessing = true
             ioExecutor.execute {
-                val loaded = uris.mapNotNull { uri ->
+                val imported = uris.mapNotNull { uri ->
                     context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                }
-                if (loaded.isNotEmpty()) {
-                    val processed = FastScanNative.scanImageToJpeg(
-                        loaded.last(), autoCrop, defaultFilter, 0, activeHd, jpegQuality
+                }.map { raw ->
+                    ScanPage(
+                        rawBytes = raw,
+                        previewSourceBytes = makePreviewBytes(raw, 1280),
+                        filter = defaultFilter,
+                        hd = activeHd
                     )
-                    capturedPages = loaded
-                    previewBytes = processed ?: loaded.last()
-                    currentFilter = defaultFilter
-                    currentRotate = 0
                 }
-                isProcessing = false
+                if (imported.isNotEmpty()) {
+                    val lastIdx = imported.lastIndex
+                    runOnMain {
+                        pages = imported
+                        currentPageIdx = lastIdx
+                        renderPreviewAsync(imported[lastIdx])
+                    }
+                } else {
+                    runOnMain { isProcessing = false }
+                }
             }
         }
     }
@@ -167,52 +247,52 @@ fun FastScanApp() {
     if (showCamera) {
         CameraScanScreen(
             mode = activeMode,
-            pageCount = capturedPages.size,
+            pageCount = pages.size,
             onClose = {
                 showCamera = false
-                if (capturedPages.isNotEmpty() && previewBytes == null) {
-                    previewBytes = capturedPages.last()
+                if (pages.isNotEmpty() && previewBytes == null) {
+                    currentPageIdx = pages.lastIndex
+                    renderPreviewAsync(pages[currentPageIdx])
                 }
             },
             onCaptured = { rawBytes ->
-                isProcessing = true
                 showCamera = false
+                isProcessing = true
                 ioExecutor.execute {
-                    val updated = capturedPages + rawBytes
-                    val enhanced = FastScanNative.scanImageToJpeg(
-                        rawBytes, autoCrop, currentFilter, currentRotate, activeHd, jpegQuality
+                    val page = ScanPage(
+                        rawBytes = rawBytes,
+                        previewSourceBytes = makePreviewBytes(rawBytes, 1280),
+                        filter = defaultFilter,
+                        hd = activeHd
                     )
-                    capturedPages = updated
-                    previewBytes = enhanced ?: rawBytes
-                    isProcessing = false
+                    runOnMain {
+                        pages = pages + page
+                        currentPageIdx = pages.lastIndex
+                        renderPreviewAsync(page)
+                    }
                 }
             }
         )
         return
     }
 
-    if (showCropScreen && capturedPages.isNotEmpty()) {
+    val activePage = pages.getOrNull(currentPageIdx)
+
+    if (showCropScreen && activePage != null) {
         CropScreen(
-            imageBytes = capturedPages.last(),
-            initialQuad = detectedQuad,
+            imageBytes = activePage.previewSourceBytes,
+            initialQuad = activePage.manualQuad ?: detectedQuad,
             onCancel = { showCropScreen = false },
             onApply = { quad ->
                 showCropScreen = false
                 detectedQuad = quad
-                val raw = capturedPages.last()
-                isProcessing = true
-                ioExecutor.execute {
-                    previewBytes = FastScanNative.scanImageWithQuad(
-                        raw, quad, currentFilter, currentRotate, activeHd, jpegQuality
-                    ) ?: raw
-                    isProcessing = false
-                }
+                updateCurrentPage { it.copy(manualQuad = quad, bakedOverride = null) }
             }
         )
         return
     }
 
-    if (showPrivacyScreen && previewBytes != null) {
+    if (showPrivacyScreen && previewBytes != null && activePage != null) {
         PrivacyToolScreen(
             imageBytes = previewBytes!!,
             onCancel = { showPrivacyScreen = false },
@@ -221,21 +301,23 @@ fun FastScanApp() {
                 val src = previewBytes ?: return@PrivacyToolScreen
                 isProcessing = true
                 ioExecutor.execute {
-                    val out = FastScanNative.applyPrivacyRect(
-                        src, x, y, w, h, mode, 18, jpegQuality
-                    )
-                    if (out != null) {
-                        previewBytes = out
-                        capturedPages = capturedPages.dropLast(1) + out
+                    val out = FastScanNative.applyPrivacyRect(src, x, y, w, h, mode, 18, jpegQuality)
+                    runOnMain {
+                        if (out != null) {
+                            previewBytes = out
+                            pages = pages.toMutableList().also {
+                                it[currentPageIdx] = it[currentPageIdx].copy(bakedOverride = out)
+                            }
+                        }
+                        isProcessing = false
                     }
-                    isProcessing = false
                 }
             }
         )
         return
     }
 
-    if (showSignatureScreen && previewBytes != null) {
+    if (showSignatureScreen && previewBytes != null && activePage != null) {
         SignatureScreen(
             onCancel = { showSignatureScreen = false },
             onConfirmPng = { sigPng ->
@@ -243,122 +325,121 @@ fun FastScanApp() {
                 val src = previewBytes ?: return@SignatureScreen
                 isProcessing = true
                 ioExecutor.execute {
-                    val out = FastScanNative.stampSignatureOnJpeg(
-                        src, sigPng, 0.56f, 0.78f, 0.95f, jpegQuality
-                    )
-                    if (out != null) {
-                        previewBytes = out
-                        capturedPages = capturedPages.dropLast(1) + out
+                    val out = FastScanNative.stampSignatureOnJpeg(src, sigPng, 0.56f, 0.78f, 0.95f, jpegQuality)
+                    runOnMain {
+                        if (out != null) {
+                            previewBytes = out
+                            pages = pages.toMutableList().also {
+                                it[currentPageIdx] = it[currentPageIdx].copy(bakedOverride = out)
+                            }
+                        }
+                        isProcessing = false
                     }
-                    isProcessing = false
                 }
             }
         )
         return
     }
 
-    if (previewBytes != null) {
+    if (previewBytes != null && activePage != null) {
         EditPreviewScreen(
             imageBytes = previewBytes!!,
-            pageCount = capturedPages.size,
-            filter = currentFilter,
-            rotateDeg = currentRotate,
-            hdEnabled = activeHd,
+            pageIndex = currentPageIdx,
+            pageCount = pages.size,
+            filter = activePage.filter,
+            rotateDeg = activePage.rotateDeg,
+            hdEnabled = activePage.hd,
             isProcessing = isProcessing,
+            onPrevPage = {
+                if (currentPageIdx > 0) {
+                    currentPageIdx -= 1
+                    renderPreviewAsync(pages[currentPageIdx])
+                }
+            },
+            onNextPage = {
+                if (currentPageIdx < pages.lastIndex) {
+                    currentPageIdx += 1
+                    renderPreviewAsync(pages[currentPageIdx])
+                }
+            },
             onCropClick = {
-                val raw = capturedPages.lastOrNull() ?: return@EditPreviewScreen
                 ioExecutor.execute {
-                    val q = FastScanNative.detectDocumentQuad(raw)
-                    if (q != null && q.size == 8) detectedQuad = q
-                    showCropScreen = true
+                    val q = FastScanNative.detectDocumentQuad(activePage.previewSourceBytes)
+                    runOnMain {
+                        if (q != null && q.size == 8) detectedQuad = q
+                        showCropScreen = true
+                    }
                 }
             },
             onPrivacyClick = { showPrivacyScreen = true },
             onSignClick = { showSignatureScreen = true },
             onFilterChange = { newFilter ->
-                currentFilter = newFilter
-                val raw = capturedPages.lastOrNull() ?: return@EditPreviewScreen
-                isProcessing = true
-                ioExecutor.execute {
-                    previewBytes = FastScanNative.scanImageToJpeg(
-                        raw, autoCrop, newFilter, currentRotate, activeHd, jpegQuality
-                    ) ?: raw
-                    isProcessing = false
-                }
+                updateCurrentPage { it.copy(filter = newFilter, bakedOverride = null) }
             },
             onRotate = {
-                currentRotate = (currentRotate + 90) % 360
-                val raw = capturedPages.lastOrNull() ?: return@EditPreviewScreen
-                isProcessing = true
-                ioExecutor.execute {
-                    previewBytes = FastScanNative.scanImageToJpeg(
-                        raw, autoCrop, currentFilter, currentRotate, activeHd, jpegQuality
-                    ) ?: raw
-                    isProcessing = false
-                }
+                updateCurrentPage { it.copy(rotateDeg = (it.rotateDeg + 90) % 360, bakedOverride = null) }
             },
             onToggleHd = {
-                activeHd = !activeHd
-                val raw = capturedPages.lastOrNull() ?: return@EditPreviewScreen
-                isProcessing = true
-                ioExecutor.execute {
-                    previewBytes = FastScanNative.scanImageToJpeg(
-                        raw, autoCrop, currentFilter, currentRotate, activeHd, jpegQuality
-                    ) ?: raw
-                    isProcessing = false
-                }
+                updateCurrentPage { it.copy(hd = !it.hd, bakedOverride = null) }
             },
             onAddPage = { showCamera = true },
             onDiscard = {
-                capturedPages = emptyList()
+                pages = emptyList()
+                currentPageIdx = 0
                 previewBytes = null
             },
             onSavePdf = {
+                val snapshot = pages.toList()
                 isProcessing = true
                 ioExecutor.execute {
                     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                     val tmpDir = File(context.cacheDir, "tmp_$stamp").apply { mkdirs() }
                     val paths = mutableListOf<String>()
 
-                    if (activeMode == ScanMode.ID_CARD && capturedPages.size >= 2) {
+                    if (activeMode == ScanMode.ID_CARD && snapshot.size >= 2) {
                         val a4 = FastScanNative.composeIdCardA4(
-                            capturedPages[0], capturedPages[1], jpegQuality
+                            snapshot[0].bakedOverride ?: snapshot[0].rawBytes,
+                            snapshot[1].bakedOverride ?: snapshot[1].rawBytes,
+                            jpegQuality
                         )
                         if (a4 != null) {
-                            val f = File(tmpDir, "id_a4.jpg").apply { writeBytes(a4) }
-                            paths.add(f.absolutePath)
+                            paths.add(File(tmpDir, "id_a4.jpg").apply { writeBytes(a4) }.absolutePath)
                         }
                     } else {
-                        capturedPages.forEachIndexed { idx, bytes ->
-                            val proc = FastScanNative.scanImageToJpeg(
-                                bytes, autoCrop, currentFilter, currentRotate, activeHd, jpegQuality
-                            ) ?: bytes
-                            val f = File(tmpDir, "p_$idx.jpg").apply { writeBytes(proc) }
-                            paths.add(f.absolutePath)
+                        snapshot.forEachIndexed { idx, p ->
+                            val proc = p.bakedOverride ?: if (p.manualQuad != null) {
+                                FastScanNative.scanImageWithQuad(
+                                    p.rawBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                )
+                            } else {
+                                FastScanNative.scanImageToJpeg(
+                                    p.rawBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                )
+                            } ?: p.rawBytes
+                            paths.add(File(tmpDir, "p_$idx.jpg").apply { writeBytes(proc) }.absolutePath)
                         }
                     }
 
                     val finalPaths = if (activeMode == ScanMode.COLLAGE && paths.size >= 2) {
-                        val col = FastScanNative.composeCollageToJpeg(
-                            paths.toTypedArray(), 2, jpegQuality
-                        )
+                        val col = FastScanNative.composeCollageToJpeg(paths.toTypedArray(), 2, jpegQuality)
                         if (col != null) {
-                            val f = File(tmpDir, "collage.jpg").apply { writeBytes(col) }
-                            listOf(f.absolutePath)
+                            listOf(File(tmpDir, "collage.jpg").apply { writeBytes(col) }.absolutePath)
                         } else paths
                     } else paths
 
-                    val outPdf = File(scansDir, "FastScan_$stamp.pdf")
+                    val outPdf = File(currentDir, "FastScan_$stamp.pdf")
                     val err = FastScanNative.exportImagesToPdf(
                         finalPaths.toTypedArray(), outPdf.absolutePath, jpegQuality
                     )
                     tmpDir.deleteRecursively()
 
-                    isProcessing = false
-                    capturedPages = emptyList()
-                    previewBytes = null
-                    docs = loadDocs(scansDir)
-                    (context as? ComponentActivity)?.runOnUiThread {
+                    val refreshed = loadDocs(currentDir)
+                    runOnMain {
+                        isProcessing = false
+                        pages = emptyList()
+                        currentPageIdx = 0
+                        previewBytes = null
+                        docs = refreshed
                         if (err.isEmpty()) {
                             Toast.makeText(context, "Saved ${outPdf.name}", Toast.LENGTH_SHORT).show()
                         } else {
@@ -377,7 +458,7 @@ fun FastScanApp() {
                 title = {
                     Text(
                         when (activeTab) {
-                            AppTab.HOME -> "FastScan"
+                            AppTab.HOME -> activeFolder ?: "FastScan"
                             AppTab.TOOLS -> "All Tools (Free)"
                             AppTab.SETTINGS -> "Settings"
                         },
@@ -386,6 +467,15 @@ fun FastScanApp() {
                 },
                 actions = {
                     if (activeTab == AppTab.HOME) {
+                        IconButton(onClick = { showNewFolderDialog = true }) {
+                            Icon(Icons.Default.CreateNewFolder, contentDescription = "New folder")
+                        }
+                        IconButton(onClick = { isGridView = !isGridView }) {
+                            Icon(
+                                if (isGridView) Icons.Default.ViewList else Icons.Default.GridView,
+                                contentDescription = "Toggle view"
+                            )
+                        }
                         IconButton(onClick = { galleryLauncher.launch("image/*") }) {
                             Icon(Icons.Default.PhotoLibrary, contentDescription = "Import")
                         }
@@ -429,9 +519,13 @@ fun FastScanApp() {
         Box(modifier = Modifier.padding(padding).fillMaxSize().background(SurfaceBg)) {
             when (activeTab) {
                 AppTab.HOME -> HomeScreen(
+                    folders = folders,
+                    activeFolder = activeFolder,
+                    onSelectFolder = { activeFolder = it },
                     docs = docs.filter { it.name.contains(searchQuery, ignoreCase = true) },
                     searchQuery = searchQuery,
                     onSearchChange = { searchQuery = it },
+                    isGridView = isGridView,
                     onShare = { file -> sharePdf(context, file) },
                     onRename = { file ->
                         renameTarget = file
@@ -439,7 +533,7 @@ fun FastScanApp() {
                     },
                     onDelete = { file ->
                         file.delete()
-                        docs = loadDocs(scansDir)
+                        docs = loadDocs(currentDir)
                     }
                 )
                 AppTab.TOOLS -> ToolsScreen(
@@ -475,9 +569,9 @@ fun FastScanApp() {
                     val target = renameTarget
                     val clean = renameText.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_")
                     if (target != null && clean.isNotEmpty()) {
-                        val dest = File(scansDir, "$clean.pdf")
+                        val dest = File(currentDir, "$clean.pdf")
                         if (!dest.exists()) target.renameTo(dest)
-                        docs = loadDocs(scansDir)
+                        docs = loadDocs(currentDir)
                     }
                     renameTarget = null
                 }) { Text("Save") }
@@ -487,13 +581,47 @@ fun FastScanApp() {
             }
         )
     }
+
+    if (showNewFolderDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewFolderDialog = false },
+            title = { Text("New Folder") },
+            text = {
+                OutlinedTextField(
+                    value = newFolderName,
+                    onValueChange = { newFolderName = it },
+                    singleLine = true,
+                    label = { Text("Folder name") }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val clean = newFolderName.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    if (clean.isNotEmpty()) {
+                        File(rootScansDir, clean).mkdirs()
+                        folders = loadFolders(rootScansDir)
+                        activeFolder = clean
+                    }
+                    newFolderName = ""
+                    showNewFolderDialog = false
+                }) { Text("Create") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewFolderDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 @Composable
 private fun HomeScreen(
+    folders: List<String>,
+    activeFolder: String?,
+    onSelectFolder: (String?) -> Unit,
     docs: List<File>,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
+    isGridView: Boolean,
     onShare: (File) -> Unit,
     onRename: (File) -> Unit,
     onDelete: (File) -> Unit
@@ -508,6 +636,27 @@ private fun HomeScreen(
             singleLine = true,
             shape = RoundedCornerShape(14.dp)
         )
+        if (folders.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = activeFolder == null,
+                    onClick = { onSelectFolder(null) },
+                    label = { Text("All") }
+                )
+                folders.forEach { folder ->
+                    FilterChip(
+                        selected = activeFolder == folder,
+                        onClick = { onSelectFolder(folder) },
+                        leadingIcon = { Icon(Icons.Default.Folder, null, Modifier.size(16.dp)) },
+                        label = { Text(folder) }
+                    )
+                }
+            }
+        }
         Spacer(Modifier.height(12.dp))
         if (docs.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -521,6 +670,43 @@ private fun HomeScreen(
                     Spacer(Modifier.height(8.dp))
                     Text("No scans yet", fontWeight = FontWeight.SemiBold)
                     Text("Tap the camera button to scan offline & ad-free", color = Color.Gray)
+                }
+            }
+        } else if (isGridView) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(docs, key = { it.absolutePath }) { file ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Column(Modifier.padding(12.dp)) {
+                            Box(
+                                Modifier.fillMaxWidth().height(72.dp)
+                                    .clip(RoundedCornerShape(10.dp)).background(TealContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.PictureAsPdf, null, tint = TealPrimary, modifier = Modifier.size(34.dp))
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Text(file.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${file.length() / 1024} KB", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                IconButton(onClick = { onRename(file) }, modifier = Modifier.size(32.dp)) {
+                                    Icon(Icons.Default.Edit, "Rename", tint = Color.Gray, modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(onClick = { onShare(file) }, modifier = Modifier.size(32.dp)) {
+                                    Icon(Icons.Default.Share, "Share", modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(onClick = { onDelete(file) }, modifier = Modifier.size(32.dp)) {
+                                    Icon(Icons.Default.Delete, "Delete", tint = Color.Gray, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -538,7 +724,7 @@ private fun HomeScreen(
                             Icon(Icons.Default.PictureAsPdf, null, tint = TealPrimary, modifier = Modifier.size(36.dp))
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
-                                Text(file.name, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                Text(file.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text("${file.length() / 1024} KB • PDF", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
                             }
                             IconButton(onClick = { onRename(file) }) {
@@ -688,7 +874,11 @@ private fun CameraScanScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val imageCapture = remember { ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build() }
+    val imageCapture = remember {
+        ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .build()
+    }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
@@ -702,7 +892,12 @@ private fun CameraScanScreen(
                         it.setSurfaceProvider(previewView.surfaceProvider)
                     }
                     provider.unbindAll()
-                    provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
+                    provider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        preview,
+                        imageCapture
+                    )
                 }, ContextCompat.getMainExecutor(ctx))
                 previewView
             }
@@ -750,11 +945,14 @@ private fun CameraScanScreen(
 @Composable
 private fun EditPreviewScreen(
     imageBytes: ByteArray,
+    pageIndex: Int,
     pageCount: Int,
     filter: Int,
     rotateDeg: Int,
     hdEnabled: Boolean,
     isProcessing: Boolean,
+    onPrevPage: () -> Unit,
+    onNextPage: () -> Unit,
     onCropClick: () -> Unit,
     onPrivacyClick: () -> Unit,
     onSignClick: () -> Unit,
@@ -769,11 +967,19 @@ private fun EditPreviewScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Preview ($pageCount page(s) • ${rotateDeg}°)") },
+                title = { Text("Page ${pageIndex + 1}/$pageCount • ${rotateDeg}°") },
                 navigationIcon = {
                     IconButton(onClick = onDiscard) { Icon(Icons.Default.Close, "Discard") }
                 },
                 actions = {
+                    if (pageCount > 1) {
+                        IconButton(onClick = onPrevPage, enabled = pageIndex > 0) {
+                            Icon(Icons.Default.ChevronLeft, "Previous page")
+                        }
+                        IconButton(onClick = onNextPage, enabled = pageIndex < pageCount - 1) {
+                            Icon(Icons.Default.ChevronRight, "Next page")
+                        }
+                    }
                     IconButton(onClick = onRotate) { Icon(Icons.Default.RotateRight, "Rotate") }
                     IconButton(onClick = onToggleHd) {
                         Icon(Icons.Default.AutoAwesome, "HD", tint = if (hdEnabled) TealPrimary else Color.Gray)
@@ -840,8 +1046,59 @@ private fun EditPreviewScreen(
     }
 }
 
+private fun makePreviewBytes(raw: ByteArray, maxSide: Int): ByteArray {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+    val largest = max(bounds.outWidth, bounds.outHeight)
+    if (largest <= maxSide || largest <= 0) return raw
+
+    var sample = 1
+    while (largest / sample > maxSide * 2) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: return raw
+    val scale = maxSide.toFloat() / max(bmp.width, bmp.height).toFloat()
+    val scaled = if (scale < 1f) {
+        Bitmap.createScaledBitmap(
+            bmp,
+            (bmp.width * scale).toInt().coerceAtLeast(1),
+            (bmp.height * scale).toInt().coerceAtLeast(1),
+            true
+        )
+    } else bmp
+    val orient = try {
+        ExifInterface(ByteArrayInputStream(raw))
+            .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    } catch (_: Exception) {
+        ExifInterface.ORIENTATION_NORMAL
+    }
+    val rotDeg = when (orient) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+        ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+        ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+        else -> 0f
+    }
+    val oriented = if (rotDeg != 0f) {
+        val m = Matrix().apply { postRotate(rotDeg) }
+        val r = Bitmap.createBitmap(scaled, 0, 0, scaled.width, scaled.height, m, true)
+        if (scaled !== bmp) scaled.recycle()
+        r
+    } else scaled
+
+    val out = ByteArrayOutputStream()
+    oriented.compress(Bitmap.CompressFormat.JPEG, 85, out)
+    if (oriented !== bmp) oriented.recycle()
+    bmp.recycle()
+    return out.toByteArray()
+}
+
+private fun loadFolders(root: File): List<String> =
+    root.listFiles { f -> f.isDirectory }
+        ?.map { it.name }
+        ?.sorted()
+        ?: emptyList()
+
 private fun loadDocs(dir: File): List<File> =
-    dir.listFiles { f -> f.extension.equals("pdf", ignoreCase = true) }
+    dir.listFiles { f -> f.isFile && f.extension.equals("pdf", ignoreCase = true) }
         ?.sortedByDescending { it.lastModified() }
         ?: emptyList()
 
