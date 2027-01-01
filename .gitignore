@@ -4,3 +4,7 @@
 *.jpg
 *.jpeg
 .DS_Store
+
+# Keep brand logo and Android launcher icons
+!assets/logo.png
+!android/app/src/main/res/mipmap-*/*.png
