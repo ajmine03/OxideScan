@@ -1,5 +1,6 @@
 use crate::geometry::{Point, Quad};
 use image::{imageops::FilterType, RgbImage};
+use std::collections::VecDeque;
 
 fn cross(o: Point, a: Point, b: Point) -> f32 {
     (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
@@ -37,13 +38,10 @@ fn angle_deg(a: Point, vertex: Point, b: Point) -> f32 {
     cos.acos().to_degrees()
 }
 
-/// Checks whether a candidate quad looks like a plausible rectangular sheet of paper
-/// (convex, no extreme diagonal shear/trapezoid distortion, balanced opposite sides).
 fn is_plausible_document_quad(q: &Quad) -> bool {
     if !is_convex_quad(q) {
         return false;
     }
-
     let top = q.tl.dist(q.tr);
     let bottom = q.bl.dist(q.br);
     let left = q.tl.dist(q.bl);
@@ -52,30 +50,25 @@ fn is_plausible_document_quad(q: &Quad) -> bool {
     if top.min(bottom) < 20.0 || left.min(right) < 20.0 {
         return false;
     }
-
-    // Reject skewed trapezoids caused by locking onto internal UI/text edges
     let h_ratio = top.max(bottom) / top.min(bottom);
     let v_ratio = left.max(right) / left.min(right);
-    if h_ratio > 1.38 || v_ratio > 1.38 {
+    if h_ratio > 1.55 || v_ratio > 1.55 {
         return false;
     }
-
-    // All 4 interior angles must be reasonably close to 90 degrees
     let angles = [
         angle_deg(q.bl, q.tl, q.tr),
         angle_deg(q.tl, q.tr, q.br),
         angle_deg(q.tr, q.br, q.bl),
         angle_deg(q.br, q.bl, q.tl),
     ];
-    if angles.iter().any(|&a| !(55.0..=125.0).contains(&a)) {
+    if angles.iter().any(|&a| !(50.0..=130.0).contains(&a)) {
         return false;
     }
-
     true
 }
 
 /// Detects clean digital screenshots / already-flat white pages so we never
-/// accidentally warp them into skewed trapezoids.
+/// warp them into skewed trapezoids.
 fn looks_like_flat_page_or_screenshot(gray: &[u8], w: usize, h: usize) -> bool {
     if w < 16 || h < 16 {
         return true;
@@ -86,13 +79,11 @@ fn looks_like_flat_page_or_screenshot(gray: &[u8], w: usize, h: usize) -> bool {
     let mut right_bright = 0usize;
 
     for y in 0..h {
-        let l = gray[y * w];
-        let r = gray[y * w + (w - 1)];
-        if l >= 230 {
+        if gray[y * w] >= 230 {
             left_bright += 1;
             white_border += 1;
         }
-        if r >= 230 {
+        if gray[y * w + (w - 1)] >= 230 {
             right_bright += 1;
             white_border += 1;
         }
@@ -111,18 +102,149 @@ fn looks_like_flat_page_or_screenshot(gray: &[u8], w: usize, h: usize) -> bool {
     let left_frac = left_bright as f32 / h as f32;
     let right_frac = right_bright as f32 / h as f32;
     let border_frac = white_border as f32 / total_border as f32;
-
-    // Classic screenshot / flat white page: both vertical margins are mostly bright white
-    // (even if there is a dark browser header or nav bar at top/bottom).
     border_frac > 0.65 || (left_frac > 0.72 && right_frac > 0.72)
+}
+
+/// Finds the largest 4-connected region in a binary mask and returns its pixel indices.
+fn largest_connected_component(mask: &[bool], w: usize, h: usize) -> Vec<(usize, usize)> {
+    let mut visited = vec![false; w * h];
+    let mut best: Vec<(usize, usize)> = Vec::new();
+    let mut queue = VecDeque::new();
+
+    for y in 0..h {
+        for x in 0..w {
+            let start = y * w + x;
+            if !mask[start] || visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            queue.clear();
+            queue.push_back((x, y));
+            let mut comp = Vec::new();
+
+            while let Some((cx, cy)) = queue.pop_front() {
+                comp.push((cx, cy));
+                let neighbors = [
+                    (cx.wrapping_sub(1), cy),
+                    (cx + 1, cy),
+                    (cx, cy.wrapping_sub(1)),
+                    (cx, cy + 1),
+                ];
+                for (nx, ny) in neighbors {
+                    if nx < w && ny < h {
+                        let ni = ny * w + nx;
+                        if mask[ni] && !visited[ni] {
+                            visited[ni] = true;
+                            queue.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+
+            if comp.len() > best.len() {
+                best = comp;
+            }
+        }
+    }
+    best
+}
+
+/// Builds a binary mask of bright, low-saturation paper pixels (rejecting skin,
+/// wood, colored clothes, shoes, and dark backgrounds).
+fn build_paper_mask(small: &RgbImage) -> Vec<bool> {
+    let w = small.width() as usize;
+    let h = small.height() as usize;
+    let raw = small.as_raw();
+
+    // Compute luminance histogram to adapt threshold to dim indoor lighting
+    let mut hist = [0u32; 256];
+    let total = (w * h).max(1);
+    for px in raw.chunks_exact(3) {
+        let l = ((px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114) / 1000) as usize;
+        hist[l.min(255)] += 1;
+    }
+
+    // Estimate bright paper level (75th percentile luminance)
+    let target = (total * 75) / 100;
+    let mut cum = 0u32;
+    let mut p75 = 160u8;
+    for (val, &cnt) in hist.iter().enumerate() {
+        cum += cnt;
+        if cum >= target as u32 {
+            p75 = val as u8;
+            break;
+        }
+    }
+    // Paper threshold stays adaptive even for shadowed indoor quiz sheets
+    let luma_thresh = (p75 as i32 - 38).clamp(105, 195) as u8;
+
+    let mut mask = vec![false; w * h];
+    for (i, px) in raw.chunks_exact(3).enumerate() {
+        let r = px[0];
+        let g = px[1];
+        let b = px[2];
+        let l = ((r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000) as u8;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let chroma = max_c - min_c;
+        // White/off-white paper is bright AND neutral (low color saturation)
+        if l >= luma_thresh && chroma <= 42 {
+            mask[i] = true;
+        }
+    }
+
+    // Light 1px morphological closing (dilate then erode) to bridge dark text lines inside the sheet
+    let mut dilated = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut any = false;
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            'outer: for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    if mask[yy * w + xx] {
+                        any = true;
+                        break 'outer;
+                    }
+                }
+            }
+            dilated[y * w + x] = any;
+        }
+    }
+
+    // Single erosion step to avoid inflating the paper boundary into hands/desk
+    let mut closed = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut all = true;
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            'outer2: for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    if !dilated[yy * w + xx] {
+                        all = false;
+                        break 'outer2;
+                    }
+                }
+            }
+            closed[y * w + x] = all;
+        }
+    }
+
+    closed
 }
 
 /// Fast automatic document quad detector.
 ///
-/// Downscales the image, checks for flat pages/screenshots first, computes Sobel
-/// edge magnitude, finds extreme corners by diagonal projection, and validates
-/// convexity, corner angles, and opposite-side ratios. Falls back to full image
-/// bounds whenever no plausible rectangular sheet is found.
+/// 1. Keeps clean digital screenshots untouched.
+/// 2. Segments the bright, low-saturation paper sheet on any cluttered background
+///    (hands, desk, floor, shoes, clothes).
+/// 3. Isolates the single largest connected paper region and extracts its 4 corners.
+/// 4. Validates convexity, angles, and opposite-side ratios.
 pub fn detect_document_quad(img: &RgbImage) -> Quad {
     let orig_w = img.width();
     let orig_h = img.height();
@@ -130,7 +252,7 @@ pub fn detect_document_quad(img: &RgbImage) -> Quad {
         return Quad::full_image(orig_w, orig_h);
     }
 
-    let max_dim = 512u32;
+    let max_dim = 320u32;
     let scale = (max_dim as f32 / orig_w.max(orig_h) as f32).min(1.0);
     let sw = ((orig_w as f32 * scale).round() as u32).max(16);
     let sh = ((orig_h as f32 * scale).round() as u32).max(16);
@@ -147,90 +269,54 @@ pub fn detect_document_quad(img: &RgbImage) -> Quad {
         return Quad::full_image(orig_w, orig_h);
     }
 
-    // 3x3 box blur to suppress noise
-    let mut blurred = gray.clone();
-    for y in 1..(h - 1) {
-        for x in 1..(w - 1) {
-            let mut sum = 0u32;
-            for ky in -1isize..=1 {
-                for kx in -1isize..=1 {
-                    let yy = (y as isize + ky) as usize;
-                    let xx = (x as isize + kx) as usize;
-                    sum += gray[yy * w + xx] as u32;
-                }
-            }
-            blurred[y * w + x] = (sum / 9) as u8;
-        }
-    }
+    let mask = build_paper_mask(&small);
+    let blob = largest_connected_component(&mask, w, h);
+    let img_area = (w * h) as f32;
+    let blob_ratio = blob.len() as f32 / img_area;
 
-    // Sobel gradient magnitude
-    let mut mag = vec![0u32; w * h];
-    let mut max_mag = 0u32;
-    for y in 1..(h - 1) {
-        for x in 1..(w - 1) {
-            let tl = blurred[(y - 1) * w + (x - 1)] as i32;
-            let tc = blurred[(y - 1) * w + x] as i32;
-            let tr = blurred[(y - 1) * w + (x + 1)] as i32;
-            let ml = blurred[y * w + (x - 1)] as i32;
-            let mr = blurred[y * w + (x + 1)] as i32;
-            let bl = blurred[(y + 1) * w + (x - 1)] as i32;
-            let bc = blurred[(y + 1) * w + x] as i32;
-            let br = blurred[(y + 1) * w + (x + 1)] as i32;
-
-            let gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
-            let gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
-            let m = (gx.abs() + gy.abs()) as u32;
-            mag[y * w + x] = m;
-            if m > max_mag {
-                max_mag = m;
-            }
-        }
-    }
-
-    if max_mag < 40 {
+    if !(0.12..=0.96).contains(&blob_ratio) {
         return Quad::full_image(orig_w, orig_h);
     }
 
-    // Keep strong edges
-    let threshold = (max_mag / 4).max(60);
+    // Extract the 4 extreme corners of the largest paper blob
+    let mut min_sum = i32::MAX;
+    let mut max_sum = i32::MIN;
+    let mut min_diff = i32::MAX;
+    let mut max_diff = i32::MIN;
 
-    // Collect strong edge points, then take robust trimmed extremes (avoid single stray pixels!)
-    let mut edge_pts: Vec<(i32, i32)> = Vec::new();
-    for y in 2..(h - 2) {
-        for x in 2..(w - 2) {
-            if mag[y * w + x] >= threshold {
-                edge_pts.push((x as i32, y as i32));
-            }
+    let mut tl = Point::new(0.0, 0.0);
+    let mut tr = Point::new((sw - 1) as f32, 0.0);
+    let mut br = Point::new((sw - 1) as f32, (sh - 1) as f32);
+    let mut bl = Point::new(0.0, (sh - 1) as f32);
+
+    for &(x, y) in &blob {
+        let xi = x as i32;
+        let yi = y as i32;
+        let sum = xi + yi;
+        let diff = yi - xi;
+
+        if sum < min_sum {
+            min_sum = sum;
+            tl = Point::new(x as f32, y as f32);
+        }
+        if sum > max_sum {
+            max_sum = sum;
+            br = Point::new(x as f32, y as f32);
+        }
+        if diff < min_diff {
+            min_diff = diff;
+            tr = Point::new(x as f32, y as f32);
+        }
+        if diff > max_diff {
+            max_diff = diff;
+            bl = Point::new(x as f32, y as f32);
         }
     }
-
-    if edge_pts.len() < 20 {
-        return Quad::full_image(orig_w, orig_h);
-    }
-
-    // Use a small percentile trim (~1.5%) so desk clutter/noise doesn't pull corners outward
-    let trim = (edge_pts.len() / 70).min(12);
-
-    let mut by_sum = edge_pts.clone();
-    by_sum.sort_unstable_by_key(|&(x, y)| x + y);
-    let tl_raw = by_sum[trim];
-    let br_raw = by_sum[by_sum.len() - 1 - trim];
-
-    let mut by_diff = edge_pts;
-    by_diff.sort_unstable_by_key(|&(x, y)| y - x);
-    let tr_raw = by_diff[trim];
-    let bl_raw = by_diff[by_diff.len() - 1 - trim];
-
-    let tl = Point::new(tl_raw.0 as f32, tl_raw.1 as f32);
-    let tr = Point::new(tr_raw.0 as f32, tr_raw.1 as f32);
-    let br = Point::new(br_raw.0 as f32, br_raw.1 as f32);
-    let bl = Point::new(bl_raw.0 as f32, bl_raw.1 as f32);
 
     let candidate = Quad { tl, tr, br, bl };
-    let img_area = (sw * sh) as f32;
-    let area_ratio = candidate.area() / img_area;
+    let quad_area_ratio = candidate.area() / img_area;
 
-    if !(0.15..=0.98).contains(&area_ratio) || !is_plausible_document_quad(&candidate) {
+    if !(0.15..=0.97).contains(&quad_area_ratio) || !is_plausible_document_quad(&candidate) {
         return Quad::full_image(orig_w, orig_h);
     }
 

@@ -188,4 +188,29 @@ mod tests {
         let q = detect_document_quad(&img);
         assert_eq!(q, Quad::full_image(w, h));
     }
+
+    #[test]
+    fn tilted_paper_on_cluttered_background_is_cropped_tightly() {
+        let (w, h) = (400u32, 520u32);
+        // Cluttered brownish desk/floor background
+        let mut img = RgbImage::from_fn(w, h, |x, y| {
+            let n = ((x * 13 + y * 29) % 35) as u8;
+            Rgb([120 + n / 2, 95 + n / 2, 70 + n / 2])
+        });
+        // Tilted bright white paper sheet inside frame
+        for y in 60..440 {
+            let left = 55 + (y - 60) / 14;
+            let right = 340 + (y - 60) / 20;
+            for x in left..right.min(w) {
+                let shade = 205u8.saturating_sub(((x + y) / 40) as u8);
+                img.put_pixel(x, y, Rgb([shade, shade, shade]));
+            }
+        }
+        let q = detect_document_quad(&img);
+        assert_ne!(q, Quad::full_image(w, h));
+        // Should crop tightly around the sheet, not include top/bottom background
+        assert!(q.tl.y > 40.0 && q.tl.y < 85.0);
+        assert!(q.br.y > 410.0 && q.br.y < 460.0);
+        assert!(q.tl.x > 35.0 && q.tl.x < 80.0);
+    }
 }
