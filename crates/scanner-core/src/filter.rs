@@ -112,11 +112,13 @@ fn adaptive_bw(img: &RgbImage, sensitivity: f32) -> RgbImage {
     RgbImage::from_raw(img.width(), img.height(), dst).expect("valid dimensions")
 }
 
-/// Local shadow removal + color enhancement (similar to scanner "Magic Color").
+/// Local shadow removal + background whitening (classic scanner "Magic Color").
+/// Turns gray/shadowed paper and faint bleed-through cleanly white while keeping
+/// text and handwritten ink sharp and dark.
 fn magic_color(img: &RgbImage) -> RgbImage {
     let w = img.width() as usize;
     let h = img.height() as usize;
-    let radius = (w.max(h) / 24).clamp(12, 48);
+    let radius = (w.max(h) / 22).clamp(16, 56);
     let (sat, stride, _) = build_integral_luma(img);
     let src = img.as_raw();
     let mut dst = vec![0u8; src.len()];
@@ -128,14 +130,18 @@ fn magic_color(img: &RgbImage) -> RgbImage {
             let in_row = &src[y * row_bytes..(y + 1) * row_bytes];
             for x in 0..w {
                 let idx = x * 3;
-                let mean = box_mean(&sat, stride, w, h, x, y, radius).max(20.0);
-                // Normalize pixel against local illumination, then gently stretch contrast
-                let gain = (238.0 / mean).clamp(0.75, 2.2);
+                let mean = box_mean(&sat, stride, w, h, x, y, radius).max(24.0);
+                // Normalize against local paper brightness (division illumination flattening)
+                let gain = (250.0 / mean).clamp(0.85, 2.8);
                 for c in 0..3 {
                     let v = in_row[idx + c] as f32 * gain;
-                    // Gentle S-curve / contrast push toward white background
-                    let stretched = (v - 128.0) * 1.18 + 136.0;
-                    out_row[idx + c] = stretched.round().clamp(0.0, 255.0) as u8;
+                    // Push near-paper pixels & faint back-page bleed-through cleanly to pure white
+                    let cleaned = if v >= 218.0 {
+                        255.0
+                    } else {
+                        ((v - 135.0) * 1.48 + 140.0).clamp(0.0, 255.0)
+                    };
+                    out_row[idx + c] = cleaned.round() as u8;
                 }
             }
         });
