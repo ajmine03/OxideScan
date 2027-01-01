@@ -9,10 +9,10 @@ use std::time::Instant;
 
 fn print_usage() {
     eprintln!(
-        "fastscan — lightweight, zero-bloat Rust document scanner\n\n\
+        "oxidescan — lightweight, zero-bloat Rust document scanner\n\n\
          USAGE:\n  \
-           fastscan <output.pdf> <image1> [image2 ...] [OPTIONS]\n  \
-           fastscan --merge <output.pdf> <in1.pdf> <in2.pdf> [...]\n\n\
+           oxidescan <output.pdf> <image1> [image2 ...] [OPTIONS]\n  \
+           oxidescan --merge <output.pdf> <in1.pdf> <in2.pdf> [...]\n\n\
          OPTIONS:\n  \
            --filter <bw|magic|gray|lighten|orig>   Filter mode (default: bw)\n  \
            --quality <1-100>                       PDF JPEG quality (default: 82)\n  \
@@ -45,7 +45,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if args[0] == "--merge" {
         if args.len() < 4 {
-            return Err("usage: fastscan --merge <output.pdf> <in1.pdf> <in2.pdf> [...]".into());
+            return Err("usage: oxidescan --merge <output.pdf> <in1.pdf> <in2.pdf> [...]".into());
         }
         let t0 = Instant::now();
         let out = &args[1];
