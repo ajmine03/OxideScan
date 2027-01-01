@@ -135,7 +135,7 @@ fun FastScanApp() {
     var docs by remember { mutableStateOf(loadDocs(currentDir)) }
     LaunchedEffect(currentDir) { docs = loadDocs(currentDir) }
 
-    var defaultFilter by remember { mutableIntStateOf(FastScanNative.FILTER_BW) }
+    var defaultFilter by remember { mutableIntStateOf(FastScanNative.FILTER_MAGIC_COLOR) }
     var jpegQuality by remember { mutableIntStateOf(78) }
     var autoCrop by remember { mutableStateOf(true) }
 
