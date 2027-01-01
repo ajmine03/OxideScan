@@ -488,12 +488,16 @@ fun FastScanApp() {
                                 val proc = p.bakedOverride ?: if (p.manualQuad != null) {
                                     FastScanNative.scanImageWithQuad(
                                         p.rawBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                    ) ?: FastScanNative.scanImageWithQuad(
+                                        p.previewSourceBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
                                     )
                                 } else {
                                     FastScanNative.scanImageToJpeg(
                                         p.rawBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                    ) ?: FastScanNative.scanImageToJpeg(
+                                        p.previewSourceBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
                                     )
-                                } ?: p.previewSourceBytes
+                                } ?: throw IllegalStateException("Failed to process page ${idx + 1}")
                                 paths.add(File(tmpDir, "p_$idx.jpg").apply { writeBytes(proc) }.absolutePath)
                             }
                         }
