@@ -285,7 +285,12 @@ fun FastScanApp() {
                         try { renderPagePreview(p) } catch (_: Throwable) { p.previewSourceBytes }
                     }
                     val lastIdx = imported.lastIndex
+                    val mlStatus = DocCornerDetector.lastStatus
+                    val anyFallback = autoCrop && imported.any { it.manualQuad == null }
                     runOnMain {
+                        if (anyFallback) {
+                            Toast.makeText(context, "ML crop fallback: $mlStatus", Toast.LENGTH_SHORT).show()
+                        }
                         pages = imported
                         pagePreviews = renderedAll
                         currentPageIdx = lastIdx
@@ -325,6 +330,9 @@ fun FastScanApp() {
                     )
                     val rendered = try { renderPagePreview(page) } catch (_: Throwable) { page.previewSourceBytes }
                     runOnMain {
+                        if (autoCrop && mlQuad == null) {
+                            Toast.makeText(context, "ML crop fallback: ${DocCornerDetector.lastStatus}", Toast.LENGTH_SHORT).show()
+                        }
                         pages = pages + page
                         pagePreviews = pagePreviews + rendered
                         currentPageIdx = pages.lastIndex
