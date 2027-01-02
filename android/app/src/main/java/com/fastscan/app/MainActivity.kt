@@ -518,6 +518,7 @@ fun FastScanApp() {
                         currentDir.mkdirs()
                         val paths = mutableListOf<String>()
 
+                        var previewFallbackPages = mutableListOf<Int>()
                         if (activeMode == ScanMode.ID_CARD && snapshot.size >= 2) {
                             val a4 = FastScanNative.composeIdCardA4(
                                 snapshot[0].bakedOverride ?: snapshot[0].rawBytes,
@@ -527,8 +528,10 @@ fun FastScanApp() {
                             paths.add(File(tmpDir, "id_a4.jpg").apply { writeBytes(a4) }.absolutePath)
                         } else {
                             snapshot.forEachIndexed { idx, p ->
+                                val inputFmt = detectImageFormat(p.rawBytes)
                                 val rawDims = readImageSize(p.rawBytes)
                                 val prevDims = readImageSize(p.previewSourceBytes)
+                                var normDims = 0 to 0
                                 var sourceUsed = "unknown"
                                 val proc = when {
                                     p.bakedOverride != null -> {
@@ -543,10 +546,27 @@ fun FastScanApp() {
                                             sourceUsed = "rawBytes_manualQuad"
                                             fromRaw
                                         } else {
-                                            sourceUsed = "previewSourceBytes_fallback"
-                                            FastScanNative.scanImageWithQuad(
-                                                p.previewSourceBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                            )
+                                            val normalized = decodeAndNormalizeForRust(p.rawBytes, 3000)
+                                            if (normalized != null) {
+                                                normDims = readImageSize(normalized)
+                                                val fromNorm = FastScanNative.scanImageWithQuad(
+                                                    normalized, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                                )
+                                                if (fromNorm != null) {
+                                                    sourceUsed = "android_decoded_max3000_manualQuad"
+                                                    fromNorm
+                                                } else {
+                                                    sourceUsed = "previewSourceBytes_fallback"
+                                                    FastScanNative.scanImageWithQuad(
+                                                        p.previewSourceBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                                    )
+                                                }
+                                            } else {
+                                                sourceUsed = "previewSourceBytes_fallback"
+                                                FastScanNative.scanImageWithQuad(
+                                                    p.previewSourceBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                                )
+                                            }
                                         }
                                     }
                                     else -> {
@@ -557,18 +577,42 @@ fun FastScanApp() {
                                             sourceUsed = "rawBytes_auto"
                                             fromRaw
                                         } else {
-                                            sourceUsed = "previewSourceBytes_fallback"
-                                            FastScanNative.scanImageToJpeg(
-                                                p.previewSourceBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                            )
+                                            val normalized = decodeAndNormalizeForRust(p.rawBytes, 3000)
+                                            if (normalized != null) {
+                                                normDims = readImageSize(normalized)
+                                                val fromNorm = FastScanNative.scanImageToJpeg(
+                                                    normalized, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                                )
+                                                if (fromNorm != null) {
+                                                    sourceUsed = "android_decoded_max3000_auto"
+                                                    fromNorm
+                                                } else {
+                                                    sourceUsed = "previewSourceBytes_fallback"
+                                                    FastScanNative.scanImageToJpeg(
+                                                        p.previewSourceBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                                    )
+                                                }
+                                            } else {
+                                                sourceUsed = "previewSourceBytes_fallback"
+                                                FastScanNative.scanImageToJpeg(
+                                                    p.previewSourceBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                                )
+                                            }
                                         }
                                     }
                                 } ?: throw IllegalStateException("Failed to process page ${idx + 1}")
                                 val outDims = readImageSize(proc)
                                 val fellBack = sourceUsed == "previewSourceBytes_fallback"
+                                if (fellBack) {
+                                    previewFallbackPages.add(idx + 1)
+                                    android.util.Log.w(
+                                        "OxideScanDebug",
+                                        "WARNING export page=${idx + 1} fell back to low-res preview! format=$inputFmt raw=${rawDims.first}x${rawDims.second} rawLen=${p.rawBytes.size}"
+                                    )
+                                }
                                 android.util.Log.i(
                                     "OxideScanDebug",
-                                    "export page=${idx + 1} source=$sourceUsed fellBackToPreview=$fellBack raw=${rawDims.first}x${rawDims.second} prev=${prevDims.first}x${prevDims.second} out=${outDims.first}x${outDims.second} filter=${p.filter} quad=${p.manualQuad?.joinToString(",") { "%.3f".format(it) } ?: "auto"}"
+                                    "export page=${idx + 1} format=$inputFmt rawLen=${p.rawBytes.size} source=$sourceUsed fellBackToPreview=$fellBack raw=${rawDims.first}x${rawDims.second} norm=${normDims.first}x${normDims.second} prev=${prevDims.first}x${prevDims.second} out=${outDims.first}x${outDims.second} filter=${p.filter} quad=${p.manualQuad?.joinToString(",") { "%.3f".format(it) } ?: "auto"}"
                                 )
                                 paths.add(File(tmpDir, "p_$idx.jpg").apply { writeBytes(proc) }.absolutePath)
                             }
@@ -603,7 +647,15 @@ fun FastScanApp() {
                             currentPageIdx = 0
                             previewBytes = null
                             activeTab = AppTab.HOME
-                            Toast.makeText(context, "Saved ${outPdf.name} (${outPdf.length() / 1024} KB)", Toast.LENGTH_SHORT).show()
+                            if (previewFallbackPages.isNotEmpty()) {
+                                Toast.makeText(
+                                    context,
+                                    "Warning: page(s) ${previewFallbackPages.joinToString(",")} exported at preview resolution!",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            } else {
+                                Toast.makeText(context, "Saved ${outPdf.name} (${outPdf.length() / 1024} KB)", Toast.LENGTH_SHORT).show()
+                            }
                         } else {
                             Toast.makeText(context, "PDF Save Failed: $err", Toast.LENGTH_LONG).show()
                         }
@@ -1319,6 +1371,133 @@ private fun readImageSize(bytes: ByteArray): Pair<Int, Int> {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     return bounds.outWidth.coerceAtLeast(0) to bounds.outHeight.coerceAtLeast(0)
+}
+
+private fun detectImageFormat(bytes: ByteArray): String {
+    if (bytes.size >= 2 && (bytes[0].toInt() and 0xFF) == 0xFF && (bytes[1].toInt() and 0xFF) == 0xD8) {
+        return "jpeg"
+    }
+    if (bytes.size >= 8 &&
+        (bytes[0].toInt() and 0xFF) == 0x89 && bytes[1] == 'P'.code.toByte() &&
+        bytes[2] == 'N'.code.toByte() && bytes[3] == 'G'.code.toByte()
+    ) {
+        return "png"
+    }
+    if (bytes.size >= 12 &&
+        bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+        bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+        bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
+        bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
+    ) {
+        return "webp"
+    }
+    if (bytes.size >= 12 &&
+        bytes[4] == 'f'.code.toByte() && bytes[5] == 't'.code.toByte() &&
+        bytes[6] == 'y'.code.toByte() && bytes[7] == 'p'.code.toByte()
+    ) {
+        val brand = String(bytes, 8, 4, Charsets.US_ASCII)
+        return when (brand) {
+            "heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1" -> "heic/heif($brand)"
+            "avif", "avis" -> "avif($brand)"
+            else -> "isobmff($brand)"
+        }
+    }
+    val head = bytes.take(8).joinToString("") { "%02x".format(it) }
+    return "unknown($head)"
+}
+
+/**
+ * Decodes formats unsupported by Rust (e.g. HEIC/HEIF) on Android, applies EXIF
+ * orientation ONCE (all 8 tags including flips), downscales to at most
+ * `maxLongSide` (never upscaling), and encodes a high-quality JPEG for Rust.
+ */
+private fun decodeAndNormalizeForRust(raw: ByteArray, maxLongSide: Int = 3000): ByteArray? {
+    val fmt = detectImageFormat(raw)
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+    val srcMax = maxOf(bounds.outWidth, bounds.outHeight)
+    if (srcMax <= 0) {
+        android.util.Log.e("OxideScanDebug", "decodeAndNormalizeForRust: invalid bounds fmt=$fmt len=${raw.size}")
+        return null
+    }
+
+    var sample = 1
+    while (srcMax / (sample * 2) >= maxLongSide) {
+        sample *= 2
+    }
+
+    var bmp: Bitmap? = null
+    for (attempt in 0 until 3) {
+        try {
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
+            break
+        } catch (oom: OutOfMemoryError) {
+            android.util.Log.w("OxideScanDebug", "decodeAndNormalizeForRust: OOM at sample=$sample, retrying")
+            sample *= 2
+        }
+    }
+    val decoded = bmp ?: run {
+        android.util.Log.e("OxideScanDebug", "decodeAndNormalizeForRust: BitmapFactory returned null fmt=$fmt")
+        return null
+    }
+
+    val orient = try {
+        ExifInterface(ByteArrayInputStream(raw))
+            .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    } catch (_: Exception) {
+        ExifInterface.ORIENTATION_NORMAL
+    }
+
+    val m = Matrix()
+    when (orient) {
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.setScale(-1f, 1f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> m.setRotate(180f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.setScale(1f, -1f)
+        ExifInterface.ORIENTATION_TRANSPOSE -> {
+            m.setRotate(90f)
+            m.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_ROTATE_90 -> m.setRotate(90f)
+        ExifInterface.ORIENTATION_TRANSVERSE -> {
+            m.setRotate(270f)
+            m.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_ROTATE_270 -> m.setRotate(270f)
+    }
+
+    val oriented = if (!m.isIdentity) {
+        val rot = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true)
+        if (rot !== decoded) decoded.recycle()
+        rot
+    } else decoded
+
+    val curMax = maxOf(oriented.width, oriented.height)
+    val scaled = if (curMax > maxLongSide) {
+        val ratio = maxLongSide.toFloat() / curMax.toFloat()
+        val tw = (oriented.width * ratio).toInt().coerceAtLeast(1)
+        val th = (oriented.height * ratio).toInt().coerceAtLeast(1)
+        val s = Bitmap.createScaledBitmap(oriented, tw, th, true)
+        if (s !== oriented) oriented.recycle()
+        s
+    } else oriented
+
+    return try {
+        val out = ByteArrayOutputStream()
+        val ok = scaled.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        if (!ok) {
+            android.util.Log.e("OxideScanDebug", "decodeAndNormalizeForRust: JPEG compress failed")
+            null
+        } else {
+            android.util.Log.i(
+                "OxideScanDebug",
+                "decodeAndNormalizeForRust: fmt=$fmt orient=$orient sample=$sample out=${scaled.width}x${scaled.height} jpgLen=${out.size()}"
+            )
+            out.toByteArray()
+        }
+    } finally {
+        scaled.recycle()
+    }
 }
 
 private fun makePreviewBytes(raw: ByteArray, maxSide: Int): ByteArray {
