@@ -12,7 +12,11 @@ import android.util.Log
 import java.io.ByteArrayInputStream
 import java.nio.FloatBuffer
 import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * On-device ML document 4-corner detector powered by DocsaidLab/DocAligner (LCNet100 ONNX, Apache-2.0).
@@ -21,13 +25,30 @@ import kotlin.math.max
  * Output: 'heatmap' float32      [1, 4, H, W], Sigmoid heatmaps (0=TL, 1=TR, 2=BR, 3=BL)
  */
 object DocCornerDetector {
-    private const val TAG = "OxideScanML"
+    private const val TAG = "OxideScanDebug"
     private const val MODEL_ASSET = "docaligner-lcnet100.onnx"
     private const val INPUT_SIZE = 256
-    private const val MIN_CONFIDENCE = 0.12f
+    // Reject low-confidence heatmap peaks so doubtful crops fall back to full image.
+    private const val MIN_CONFIDENCE = 0.35f
 
     @Volatile
     var lastStatus: String = "uninitialized"
+        private set
+
+    @Volatile
+    var lastDetector: String = "none"
+        private set
+
+    @Volatile
+    var lastConfidence: Float = 0f
+        private set
+
+    @Volatile
+    var lastValidation: String = "none"
+        private set
+
+    @Volatile
+    var lastPeaks: FloatArray = FloatArray(4)
         private set
 
     @Volatile
@@ -108,13 +129,32 @@ object DocCornerDetector {
             }
             val outShape = outTensor.info.shape
             val fb = outTensor.floatBuffer
-            val quad = extractCornersFromBuffer(fb, outShape)
-            if (quad != null && isSaneQuad(quad)) {
-                lastStatus = "ok (shape=${outShape.contentToString()})"
-                Log.i(TAG, lastStatus)
-                quad
+            val rawQuad = extractCornersFromBuffer(fb, outShape)
+            if (rawQuad != null) {
+                val ordered = orderQuadCw(rawQuad)
+                val reason = validateNormalizedQuad(ordered)
+                val peaksStr = lastPeaks.joinToString(",") { "%.3f".format(it) }
+                val quadStr = ordered.joinToString(",") { "%.3f".format(it) }
+                if (reason == null) {
+                    lastDetector = "docaligner_ml"
+                    lastValidation = "ok"
+                    lastStatus = "ok conf=%.3f peaks=[%s]".format(lastConfidence, peaksStr)
+                    Log.i(TAG, "detect detector=docaligner_ml conf=%.3f peaks=[%s] val=ok quad=[%s] shape=%s".format(
+                        lastConfidence, peaksStr, quadStr, outShape.contentToString()
+                    ))
+                    ordered
+                } else {
+                    lastDetector = "full_image_fallback"
+                    lastValidation = reason
+                    lastStatus = "rejected:$reason conf=%.3f peaks=[%s]".format(lastConfidence, peaksStr)
+                    Log.w(TAG, "detect detector=full_image_fallback conf=%.3f peaks=[%s] val=%s quad=[%s]".format(
+                        lastConfidence, peaksStr, reason, quadStr
+                    ))
+                    null
+                }
             } else {
-                Log.w(TAG, "fallback: $lastStatus")
+                lastDetector = "full_image_fallback"
+                Log.w(TAG, "detect detector=full_image_fallback conf=%.3f val=%s".format(lastConfidence, lastStatus))
                 null
             }
         } catch (t: Throwable) {
@@ -145,6 +185,7 @@ object DocCornerDetector {
 
         val out = FloatArray(8)
         val peaks = FloatArray(4)
+        var minPeak = 1f
         for (c in 0 until 4) {
             val offset = c * mapSize
             var maxVal = -1f
@@ -162,10 +203,7 @@ object DocCornerDetector {
                 }
             }
             peaks[c] = maxVal
-            if (maxVal < MIN_CONFIDENCE) {
-                lastStatus = "low_conf: c=$c peak=$maxVal"
-                return null
-            }
+            if (maxVal < minPeak) minPeak = maxVal
 
             // Sub-pixel centroid refinement in 5x5 window around peak
             var sumW = 0f
@@ -193,23 +231,124 @@ object DocCornerDetector {
             out[c * 2] = (cx / (w - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
             out[c * 2 + 1] = (cy / (h - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
         }
+        lastPeaks = peaks
+        lastConfidence = minPeak
+        if (minPeak < MIN_CONFIDENCE) {
+            lastValidation = "low_conf"
+            lastStatus = "low_conf min=%.3f peaks=[%s]".format(
+                minPeak, peaks.joinToString(",") { "%.3f".format(it) }
+            )
+            return null
+        }
         lastStatus = "peaks=${peaks.joinToString(",") { "%.2f".format(it) }}"
         return out
     }
 
-    private fun isSaneQuad(q: FloatArray): Boolean {
-        if (q.size != 8) return false
+    /**
+     * Orders 4 normalized corner points clockwise around their centroid starting
+     * from the top-left vertex (smallest x + y), matching Rust Quad::from_points.
+     */
+    private fun orderQuadCw(q: FloatArray): FloatArray {
+        val pts = (0 until 4).map { q[it * 2] to q[it * 2 + 1] }
+        val cx = pts.map { it.first }.average().toFloat()
+        val cy = pts.map { it.second }.average().toFloat()
+        val sorted = pts.sortedBy { atan2((it.second - cy).toDouble(), (it.first - cx).toDouble()) }
+        var tlIdx = 0
+        var minSum = Float.MAX_VALUE
+        sorted.forEachIndexed { idx, p ->
+            val s = p.first + p.second
+            if (s < minSum) {
+                minSum = s
+                tlIdx = idx
+            }
+        }
+        val rotated = (0 until 4).map { sorted[(tlIdx + it) % 4] }.toMutableList()
+        var signedArea = 0f
+        for (i in 0 until 4) {
+            val j = (i + 1) % 4
+            signedArea += rotated[i].first * rotated[j].second - rotated[j].first * rotated[i].second
+        }
+        if (signedArea < 0f) {
+            val tmp = rotated[1]
+            rotated[1] = rotated[3]
+            rotated[3] = tmp
+        }
+        return floatArrayOf(
+            rotated[0].first, rotated[0].second,
+            rotated[1].first, rotated[1].second,
+            rotated[2].first, rotated[2].second,
+            rotated[3].first, rotated[3].second
+        )
+    }
+
+    private fun cross2d(ax: Float, ay: Float, bx: Float, by: Float, cx: Float, cy: Float): Float =
+        (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+    private fun angleDeg(
+        ax: Float, ay: Float, vx: Float, vy: Float, bx: Float, by: Float
+    ): Float {
+        val v1x = ax - vx
+        val v1y = ay - vy
+        val v2x = bx - vx
+        val v2y = by - vy
+        val n1 = hypot(v1x.toDouble(), v1y.toDouble()).toFloat()
+        val n2 = hypot(v2x.toDouble(), v2y.toDouble()).toFloat()
+        if (n1 < 1e-4f || n2 < 1e-4f) return 0f
+        val cos = ((v1x * v2x + v1y * v2y) / (n1 * n2)).coerceIn(-1f, 1f)
+        return Math.toDegrees(acos(cos.toDouble())).toFloat()
+    }
+
+    /**
+     * Validates a normalized quad with the same tilt-friendly rules as Rust validate_quad.
+     * Returns null when valid, or a short rejection reason string.
+     */
+    private fun validateNormalizedQuad(q: FloatArray): String? {
+        if (q.size != 8) return "bad_size"
+        if (q.any { !it.isFinite() }) return "non_finite_coord"
+
+        var sign = 0
+        for (i in 0 until 4) {
+            val j = (i + 1) % 4
+            val k = (i + 2) % 4
+            val c = cross2d(q[i * 2], q[i * 2 + 1], q[j * 2], q[j * 2 + 1], q[k * 2], q[k * 2 + 1])
+            if (abs(c) < 1e-5f) return "collinear_or_degenerate"
+            val s = if (c > 0f) 1 else -1
+            if (sign == 0) sign = s else if (sign != s) return "not_convex"
+        }
+
         var area = 0f
         for (i in 0 until 4) {
             val j = (i + 1) % 4
             area += q[i * 2] * q[j * 2 + 1] - q[j * 2] * q[i * 2 + 1]
         }
         val normArea = abs(area) * 0.5f
-        if (normArea !in 0.12f..0.99f) {
-            lastStatus = "bad_area=$normArea"
-            return false
-        }
-        return true
+        if (normArea < 0.15f) return "area_too_small"
+        if (normArea > 0.995f) return "area_full_image"
+
+        val top = hypot((q[2] - q[0]).toDouble(), (q[3] - q[1]).toDouble()).toFloat()
+        val right = hypot((q[4] - q[2]).toDouble(), (q[5] - q[3]).toDouble()).toFloat()
+        val bottom = hypot((q[6] - q[4]).toDouble(), (q[7] - q[5]).toDouble()).toFloat()
+        val left = hypot((q[0] - q[6]).toDouble(), (q[1] - q[7]).toDouble()).toFloat()
+        if (min(top, bottom) < 0.10f || min(left, right) < 0.10f) return "side_too_short"
+
+        val hRatio = max(top, bottom) / min(top, bottom)
+        val vRatio = max(left, right) / min(left, right)
+        if (hRatio > 2.2f || vRatio > 2.2f) return "side_ratio_extreme"
+
+        val angles = listOf(
+            angleDeg(q[6], q[7], q[0], q[1], q[2], q[3]),
+            angleDeg(q[0], q[1], q[2], q[3], q[4], q[5]),
+            angleDeg(q[2], q[3], q[4], q[5], q[6], q[7]),
+            angleDeg(q[4], q[5], q[6], q[7], q[0], q[1])
+        )
+        if (angles.any { it < 35f || it > 145f }) return "angle_out_of_range"
+
+        val w = max(top, bottom)
+        val h = max(left, right)
+        val aspect = max(w, h) / min(w, h).coerceAtLeast(1e-4f)
+        if (aspect > 4.5f) return "aspect_too_extreme"
+
+        return null
     }
 
     private fun decodeOrientedDownscaled(bytes: ByteArray, maxSide: Int): Bitmap? {

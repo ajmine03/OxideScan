@@ -272,6 +272,19 @@ fun FastScanApp() {
                 }.map { raw ->
                     val previewSrc = makePreviewBytes(raw, 1280)
                     val mlQuad = if (autoCrop) DocCornerDetector.detectNormalizedQuad(context, previewSrc) else null
+                    val rawDims = readImageSize(raw)
+                    val prevDims = readImageSize(previewSrc)
+                    val detector = when {
+                        !autoCrop -> "disabled"
+                        mlQuad != null -> "docaligner_ml"
+                        else -> "rust_fallback"
+                    }
+                    android.util.Log.i(
+                        "OxideScanDebug",
+                        "import detector=$detector conf=%.3f val=%s raw=${rawDims.first}x${rawDims.second} prev=${prevDims.first}x${prevDims.second} quad=${mlQuad?.joinToString(",") { "%.3f".format(it) } ?: "null"}".format(
+                            DocCornerDetector.lastConfidence, DocCornerDetector.lastValidation
+                        )
+                    )
                     ScanPage(
                         rawBytes = raw,
                         previewSourceBytes = previewSrc,
@@ -321,6 +334,19 @@ fun FastScanApp() {
                 ioExecutor.execute {
                     val previewSrc = makePreviewBytes(rawBytes, 1280)
                     val mlQuad = if (autoCrop) DocCornerDetector.detectNormalizedQuad(context, previewSrc) else null
+                    val rawDims = readImageSize(rawBytes)
+                    val prevDims = readImageSize(previewSrc)
+                    val detector = when {
+                        !autoCrop -> "disabled"
+                        mlQuad != null -> "docaligner_ml"
+                        else -> "rust_fallback"
+                    }
+                    android.util.Log.i(
+                        "OxideScanDebug",
+                        "capture detector=$detector conf=%.3f val=%s raw=${rawDims.first}x${rawDims.second} prev=${prevDims.first}x${prevDims.second} quad=${mlQuad?.joinToString(",") { "%.3f".format(it) } ?: "null"}".format(
+                            DocCornerDetector.lastConfidence, DocCornerDetector.lastValidation
+                        )
+                    )
                     val page = ScanPage(
                         rawBytes = rawBytes,
                         previewSourceBytes = previewSrc,
@@ -501,19 +527,49 @@ fun FastScanApp() {
                             paths.add(File(tmpDir, "id_a4.jpg").apply { writeBytes(a4) }.absolutePath)
                         } else {
                             snapshot.forEachIndexed { idx, p ->
-                                val proc = p.bakedOverride ?: if (p.manualQuad != null) {
-                                    FastScanNative.scanImageWithQuad(
-                                        p.rawBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                    ) ?: FastScanNative.scanImageWithQuad(
-                                        p.previewSourceBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                    )
-                                } else {
-                                    FastScanNative.scanImageToJpeg(
-                                        p.rawBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                    ) ?: FastScanNative.scanImageToJpeg(
-                                        p.previewSourceBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                    )
+                                val rawDims = readImageSize(p.rawBytes)
+                                val prevDims = readImageSize(p.previewSourceBytes)
+                                var sourceUsed = "unknown"
+                                val proc = when {
+                                    p.bakedOverride != null -> {
+                                        sourceUsed = "bakedOverride"
+                                        p.bakedOverride
+                                    }
+                                    p.manualQuad != null -> {
+                                        val fromRaw = FastScanNative.scanImageWithQuad(
+                                            p.rawBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                        )
+                                        if (fromRaw != null) {
+                                            sourceUsed = "rawBytes_manualQuad"
+                                            fromRaw
+                                        } else {
+                                            sourceUsed = "previewSourceBytes_fallback"
+                                            FastScanNative.scanImageWithQuad(
+                                                p.previewSourceBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                            )
+                                        }
+                                    }
+                                    else -> {
+                                        val fromRaw = FastScanNative.scanImageToJpeg(
+                                            p.rawBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                        )
+                                        if (fromRaw != null) {
+                                            sourceUsed = "rawBytes_auto"
+                                            fromRaw
+                                        } else {
+                                            sourceUsed = "previewSourceBytes_fallback"
+                                            FastScanNative.scanImageToJpeg(
+                                                p.previewSourceBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                            )
+                                        }
+                                    }
                                 } ?: throw IllegalStateException("Failed to process page ${idx + 1}")
+                                val outDims = readImageSize(proc)
+                                val fellBack = sourceUsed == "previewSourceBytes_fallback"
+                                android.util.Log.i(
+                                    "OxideScanDebug",
+                                    "export page=${idx + 1} source=$sourceUsed fellBackToPreview=$fellBack raw=${rawDims.first}x${rawDims.second} prev=${prevDims.first}x${prevDims.second} out=${outDims.first}x${outDims.second} filter=${p.filter} quad=${p.manualQuad?.joinToString(",") { "%.3f".format(it) } ?: "auto"}"
+                                )
                                 paths.add(File(tmpDir, "p_$idx.jpg").apply { writeBytes(proc) }.absolutePath)
                             }
                         }
@@ -1257,6 +1313,12 @@ private fun EditPreviewScreen(
             }
         }
     }
+}
+
+private fun readImageSize(bytes: ByteArray): Pair<Int, Int> {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    return bounds.outWidth.coerceAtLeast(0) to bounds.outHeight.coerceAtLeast(0)
 }
 
 private fun makePreviewBytes(raw: ByteArray, maxSide: Int): ByteArray {
