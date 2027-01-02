@@ -6,10 +6,16 @@ import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
 import android.media.ExifInterface
 import android.util.Log
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.FloatBuffer
 import kotlin.math.abs
 import kotlin.math.acos
@@ -17,12 +23,16 @@ import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * On-device ML document 4-corner detector powered by DocsaidLab/DocAligner (LCNet100 ONNX, Apache-2.0).
  *
  * Input:  'img'     float32 NCHW [1, 3, 256, 256], RGB normalized to 0..1
  * Output: 'heatmap' float32      [1, 4, H, W], Sigmoid heatmaps (0=TL, 1=TR, 2=BR, 3=BL)
+ *
+ * Runs 3 padded passes (0%, 10%, 25% black border) and accepts a crop only when
+ * at least 2 valid runs agree within 4% of the image diagonal.
  */
 object DocCornerDetector {
     private const val TAG = "OxideScanDebug"
@@ -30,6 +40,22 @@ object DocCornerDetector {
     private const val INPUT_SIZE = 256
     // Reject low-confidence heatmap peaks so doubtful crops fall back to full image.
     private const val MIN_CONFIDENCE = 0.35f
+    // Multi-padding fractions around the oriented input bitmap.
+    private val PAD_FRACTIONS = floatArrayOf(0.0f, 0.10f, 0.25f)
+    // Padding border color (kept black per user's ONNX test; gray comparison requires onnxruntime).
+    private const val PAD_COLOR = Color.BLACK
+    // Input channel order (RGB per model card; BGR comparison requires onnxruntime).
+    private const val USE_BGR = false
+    // Two valid runs must agree on all 4 corners within 4% of image diagonal.
+    private const val MAX_AGREE_DIAG_FRAC = 0.04f
+
+    private data class PadRunResult(
+        val padFrac: Float,
+        val minPeak: Float,
+        val peaks: FloatArray,
+        val quad: FloatArray?,
+        val validation: String
+    )
 
     @Volatile
     var lastStatus: String = "uninitialized"
@@ -90,17 +116,144 @@ object DocCornerDetector {
     }
 
     /**
-     * Runs DocAligner on encoded JPEG/PNG bytes and returns normalized corners
-     * `[tlx, tly, trx, try, brx, bry, blx, bly]` in 0..1, or `null` if low confidence.
+     * Runs DocAligner with 0%, 10%, and 25% black padding, maps corners back to
+     * original image coordinates, and accepts a crop only when at least two valid
+     * runs agree within 4% of the image diagonal. Returns `null` to keep full image.
      */
     fun detectNormalizedQuad(context: Context, imageBytes: ByteArray): FloatArray? {
         val (ortEnv, ortSession) = ensureSession(context) ?: return null
         val bitmap = decodeOrientedDownscaled(imageBytes, 640) ?: run {
             lastStatus = "decode_null"
+            lastDetector = "full_image_fallback"
+            lastValidation = "decode_null"
             return null
         }
-        val resized = Bitmap.createScaledBitmap(bitmap, INPUT_SIZE, INPUT_SIZE, true)
-        if (resized !== bitmap) bitmap.recycle()
+
+        return try {
+            val origW = bitmap.width
+            val origH = bitmap.height
+            val diag = hypot(origW.toDouble(), origH.toDouble()).toFloat().coerceAtLeast(1f)
+            val runs = mutableListOf<PadRunResult>()
+
+            for (padFrac in PAD_FRACTIONS) {
+                val r = runSinglePass(ortEnv, ortSession, bitmap, padFrac)
+                runs.add(r)
+                val peaksStr = r.peaks.joinToString(",") { "%.3f".format(it) }
+                val quadStr = r.quad?.joinToString(",") { "%.3f".format(it) } ?: "null"
+                Log.i(
+                    TAG,
+                    "detect_run pad=${(padFrac * 100).roundToInt()}% color=${if (USE_BGR) "bgr" else "rgb"} conf=%.3f peaks=[%s] val=%s quad=[%s]".format(
+                        r.minPeak, peaksStr, r.validation, quadStr
+                    )
+                )
+            }
+
+            val validRuns = runs.filter { it.quad != null }
+            var bestConsensus: FloatArray? = null
+            var bestAgreeLabels = ""
+            var bestScore = -1f
+            var bestMinPeak = 0f
+            var bestPeaks = FloatArray(4)
+            var minObservedPairDiag = Float.MAX_VALUE
+
+            // Find all pairs of valid runs that agree on every corner within 4% of diagonal.
+            for (i in validRuns.indices) {
+                for (j in (i + 1) until validRuns.size) {
+                    val ri = validRuns[i]
+                    val rj = validRuns[j]
+                    val distFrac = maxCornerDistDiagFrac(ri.quad!!, rj.quad!!, origW.toFloat(), origH.toFloat(), diag)
+                    if (distFrac < minObservedPairDiag) minObservedPairDiag = distFrac
+                    if (distFrac <= MAX_AGREE_DIAG_FRAC) {
+                        val group = validRuns.filter { rk ->
+                            maxCornerDistDiagFrac(ri.quad, rk.quad!!, origW.toFloat(), origH.toFloat(), diag) <= MAX_AGREE_DIAG_FRAC &&
+                                maxCornerDistDiagFrac(rj.quad, rk.quad, origW.toFloat(), origH.toFloat(), diag) <= MAX_AGREE_DIAG_FRAC
+                        }
+                        val score = group.size * 10f + group.map { it.minPeak }.average().toFloat()
+                        if (score > bestScore) {
+                            val avgQuad = FloatArray(8)
+                            for (k in 0 until 8) {
+                                avgQuad[k] = (group.sumOf { it.quad!![k].toDouble() } / group.size).toFloat().coerceIn(0f, 1f)
+                            }
+                            val ordered = orderQuadCw(avgQuad)
+                            val recheck = validateNormalizedQuad(ordered)
+                            if (recheck == null) {
+                                bestScore = score
+                                bestConsensus = ordered
+                                bestAgreeLabels = group.joinToString(",") { "${(it.padFrac * 100).roundToInt()}%" }
+                                bestMinPeak = group.maxOf { it.minPeak }
+                                bestPeaks = group.maxByOrNull { it.minPeak }?.peaks ?: FloatArray(4)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (bestConsensus != null) {
+                lastDetector = "docaligner_ml"
+                lastConfidence = bestMinPeak
+                lastPeaks = bestPeaks
+                lastValidation = "consensus:$bestAgreeLabels"
+                lastStatus = "ok [$bestAgreeLabels] conf=%.3f".format(bestMinPeak)
+                val overlayPath = saveQuadOverlay(context, bitmap, bestConsensus, true)
+                Log.i(
+                    TAG,
+                    "detect_final decision=ACCEPT agreeing=[$bestAgreeLabels] conf=%.3f quad=[%s] overlay=%s".format(
+                        bestMinPeak,
+                        bestConsensus.joinToString(",") { "%.3f".format(it) },
+                        overlayPath ?: "none"
+                    )
+                )
+                bestConsensus
+            } else {
+                val reason = when {
+                    validRuns.isEmpty() -> "no_valid_runs"
+                    validRuns.size == 1 -> "single_valid_run"
+                    else -> "no_consensus"
+                }
+                val bestAny = validRuns.maxByOrNull { it.minPeak } ?: runs.maxByOrNull { it.minPeak }
+                lastDetector = "full_image_fallback"
+                lastConfidence = bestAny?.minPeak ?: 0f
+                lastPeaks = bestAny?.peaks ?: FloatArray(4)
+                lastValidation = reason
+                lastStatus = "rejected:$reason valid=${validRuns.size}/${runs.size}"
+                val overlayPath = saveQuadOverlay(context, bitmap, bestAny?.quad, false)
+                val pairStr = if (minObservedPairDiag < Float.MAX_VALUE) "%.4f".format(minObservedPairDiag) else "na"
+                Log.w(
+                    TAG,
+                    "detect_final decision=REJECT reason=$reason valid=${validRuns.size}/${runs.size} minPairDiag=$pairStr overlay=${overlayPath ?: "none"}"
+                )
+                null
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun runSinglePass(
+        ortEnv: OrtEnvironment,
+        ortSession: OrtSession,
+        src: Bitmap,
+        padFrac: Float
+    ): PadRunResult {
+        val origW = src.width
+        val origH = src.height
+        val padX = (origW * padFrac).roundToInt()
+        val padY = (origH * padFrac).roundToInt()
+        val paddedW = origW + 2 * padX
+        val paddedH = origH + 2 * padY
+
+        val padded = if (padX > 0 || padY > 0) {
+            Bitmap.createBitmap(paddedW, paddedH, Bitmap.Config.ARGB_8888).also { bmp ->
+                val canvas = Canvas(bmp)
+                canvas.drawColor(PAD_COLOR)
+                canvas.drawBitmap(src, padX.toFloat(), padY.toFloat(), null)
+            }
+        } else {
+            src
+        }
+
+        val resized = Bitmap.createScaledBitmap(padded, INPUT_SIZE, INPUT_SIZE, true)
+        if (padded !== src) padded.recycle()
 
         val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
         resized.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
@@ -110,9 +263,18 @@ object DocCornerDetector {
         val floatData = FloatArray(3 * plane)
         for (i in 0 until plane) {
             val c = pixels[i]
-            floatData[i] = ((c shr 16) and 0xFF) / 255.0f
-            floatData[plane + i] = ((c shr 8) and 0xFF) / 255.0f
-            floatData[2 * plane + i] = (c and 0xFF) / 255.0f
+            val r = ((c shr 16) and 0xFF) / 255.0f
+            val g = ((c shr 8) and 0xFF) / 255.0f
+            val b = (c and 0xFF) / 255.0f
+            if (USE_BGR) {
+                floatData[i] = b
+                floatData[plane + i] = g
+                floatData[2 * plane + i] = r
+            } else {
+                floatData[i] = r
+                floatData[plane + i] = g
+                floatData[2 * plane + i] = b
+            }
         }
 
         val shape = longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
@@ -123,51 +285,109 @@ object DocCornerDetector {
             val inputName = ortSession.inputNames.firstOrNull() ?: "img"
             results = ortSession.run(mapOf(inputName to inputTensor))
 
-            val outTensor = results[0] as? OnnxTensor ?: run {
-                lastStatus = "output_not_tensor: ${results[0]?.javaClass?.simpleName}"
-                return null
-            }
+            val outTensor = results[0] as? OnnxTensor
+                ?: return PadRunResult(padFrac, 0f, FloatArray(4), null, "output_not_tensor")
             val outShape = outTensor.info.shape
             val fb = outTensor.floatBuffer
-            val rawQuad = extractCornersFromBuffer(fb, outShape)
-            if (rawQuad != null) {
-                val ordered = orderQuadCw(rawQuad)
-                val reason = validateNormalizedQuad(ordered)
-                val peaksStr = lastPeaks.joinToString(",") { "%.3f".format(it) }
-                val quadStr = ordered.joinToString(",") { "%.3f".format(it) }
-                if (reason == null) {
-                    lastDetector = "docaligner_ml"
-                    lastValidation = "ok"
-                    lastStatus = "ok conf=%.3f peaks=[%s]".format(lastConfidence, peaksStr)
-                    Log.i(TAG, "detect detector=docaligner_ml conf=%.3f peaks=[%s] val=ok quad=[%s] shape=%s".format(
-                        lastConfidence, peaksStr, quadStr, outShape.contentToString()
-                    ))
-                    ordered
-                } else {
-                    lastDetector = "full_image_fallback"
-                    lastValidation = reason
-                    lastStatus = "rejected:$reason conf=%.3f peaks=[%s]".format(lastConfidence, peaksStr)
-                    Log.w(TAG, "detect detector=full_image_fallback conf=%.3f peaks=[%s] val=%s quad=[%s]".format(
-                        lastConfidence, peaksStr, reason, quadStr
-                    ))
-                    null
-                }
+            val extracted = extractCornersWithPeaks(fb, outShape)
+                ?: return PadRunResult(padFrac, 0f, FloatArray(4), null, "bad_output")
+
+            val (paddedQuad, peaks, minPeak) = extracted
+            if (minPeak < MIN_CONFIDENCE) {
+                return PadRunResult(padFrac, minPeak, peaks, null, "low_conf")
+            }
+
+            // Map corners back from padded image coordinates into original 0..1 coordinates and clamp.
+            val unpadded = FloatArray(8)
+            for (i in 0 until 4) {
+                val px = paddedQuad[i * 2] * paddedW - padX
+                val py = paddedQuad[i * 2 + 1] * paddedH - padY
+                unpadded[i * 2] = (px / origW).coerceIn(0f, 1f)
+                unpadded[i * 2 + 1] = (py / origH).coerceIn(0f, 1f)
+            }
+            val ordered = orderQuadCw(unpadded)
+            val reason = validateNormalizedQuad(ordered)
+            if (reason == null) {
+                PadRunResult(padFrac, minPeak, peaks, ordered, "ok")
             } else {
-                lastDetector = "full_image_fallback"
-                Log.w(TAG, "detect detector=full_image_fallback conf=%.3f val=%s".format(lastConfidence, lastStatus))
-                null
+                PadRunResult(padFrac, minPeak, peaks, null, reason)
             }
         } catch (t: Throwable) {
-            lastStatus = "run_error: ${t.javaClass.simpleName}: ${t.message}"
-            Log.e(TAG, lastStatus, t)
-            null
+            Log.e(TAG, "detect_run pad=${(padFrac * 100).roundToInt()}% error: ${t.javaClass.simpleName}: ${t.message}", t)
+            PadRunResult(padFrac, 0f, FloatArray(4), null, "run_error")
         } finally {
             try { results?.close() } catch (_: Throwable) {}
             try { inputTensor?.close() } catch (_: Throwable) {}
         }
     }
 
-    private fun extractCornersFromBuffer(fb: FloatBuffer, shape: LongArray): FloatArray? {
+    private fun maxCornerDistDiagFrac(
+        a: FloatArray,
+        b: FloatArray,
+        origW: Float,
+        origH: Float,
+        diag: Float
+    ): Float {
+        var maxD = 0f
+        for (i in 0 until 4) {
+            val dx = (a[i * 2] - b[i * 2]) * origW
+            val dy = (a[i * 2 + 1] - b[i * 2 + 1]) * origH
+            val d = hypot(dx.toDouble(), dy.toDouble()).toFloat() / diag
+            if (d > maxD) maxD = d
+        }
+        return maxD
+    }
+
+    private fun saveQuadOverlay(
+        context: Context,
+        src: Bitmap,
+        quad: FloatArray?,
+        accepted: Boolean
+    ): String? {
+        return try {
+            val dir = File(context.getExternalFilesDir(null) ?: context.cacheDir, "debug_overlays")
+            dir.mkdirs()
+            val out = src.copy(Bitmap.Config.ARGB_8888, true)
+            val canvas = Canvas(out)
+            val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = (max(out.width, out.height) / 160f).coerceIn(3f, 8f)
+                color = if (accepted) Color.rgb(242, 120, 40) else Color.rgb(80, 200, 120)
+            }
+            if (quad != null && quad.size == 8) {
+                val path = Path().apply {
+                    moveTo(quad[0] * out.width, quad[1] * out.height)
+                    lineTo(quad[2] * out.width, quad[3] * out.height)
+                    lineTo(quad[4] * out.width, quad[5] * out.height)
+                    lineTo(quad[6] * out.width, quad[7] * out.height)
+                    close()
+                }
+                canvas.drawPath(path, stroke)
+                val dotColors = intArrayOf(
+                    Color.rgb(40, 220, 80),   // TL green
+                    Color.rgb(250, 220, 40),  // TR yellow
+                    Color.rgb(235, 60, 60),   // BR red
+                    Color.rgb(60, 140, 245)   // BL blue
+                )
+                val r = stroke.strokeWidth * 2f
+                val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+                for (i in 0 until 4) {
+                    fill.color = dotColors[i]
+                    canvas.drawCircle(quad[i * 2] * out.width, quad[i * 2 + 1] * out.height, r, fill)
+                }
+            } else {
+                canvas.drawRect(0f, 0f, out.width.toFloat(), out.height.toFloat(), stroke)
+            }
+            val file = File(dir, "overlay_${System.currentTimeMillis()}_${if (accepted) "accept" else "reject"}.png")
+            FileOutputStream(file).use { out.compress(Bitmap.CompressFormat.PNG, 90, it) }
+            out.recycle()
+            file.absolutePath
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun extractCornersWithPeaks(fb: FloatBuffer, shape: LongArray): Triple<FloatArray, FloatArray, Float>? {
         if (shape.size != 4 || shape[1] < 4L) {
             lastStatus = "bad_shape: ${shape.contentToString()}"
             return null
@@ -231,17 +451,7 @@ object DocCornerDetector {
             out[c * 2] = (cx / (w - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
             out[c * 2 + 1] = (cy / (h - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
         }
-        lastPeaks = peaks
-        lastConfidence = minPeak
-        if (minPeak < MIN_CONFIDENCE) {
-            lastValidation = "low_conf"
-            lastStatus = "low_conf min=%.3f peaks=[%s]".format(
-                minPeak, peaks.joinToString(",") { "%.3f".format(it) }
-            )
-            return null
-        }
-        lastStatus = "peaks=${peaks.joinToString(",") { "%.2f".format(it) }}"
-        return out
+        return Triple(out, peaks, minPeak)
     }
 
     /**
