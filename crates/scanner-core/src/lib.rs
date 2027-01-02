@@ -6,7 +6,7 @@ pub mod tools;
 
 pub use detect::{detect_document_quad, detect_document_quad_with_info, DetectionInfo};
 pub use exif::{apply_exif_orientation, decode_oriented_rgb, read_jpeg_exif_orientation};
-pub use filter::{apply_filter, FilterMode};
+pub use filter::{apply_filter, looks_like_document, FilterMode};
 pub use geometry::{perspective_warp, validate_quad, validate_quad_normalized, Point, Quad};
 pub use tools::{
     compose_collage, compose_id_card_a4, mosaic_rect, redact_rect, rotate, sharpen_hd,
@@ -29,7 +29,7 @@ impl Default for ScanOptions {
     fn default() -> Self {
         Self {
             auto_crop: true,
-            filter: FilterMode::BlackWhite,
+            filter: FilterMode::Auto,
             manual_quad: None,
             rotate_degrees: 0,
             hd_sharpen: false,
@@ -225,8 +225,37 @@ mod tests {
         let mc = apply_filter(&img, FilterMode::MagicColor);
         let bg = mc.get_pixel(10, 10).0[0];
         let ink = mc.get_pixel(60, 60).0[0];
-        assert!(bg >= 245, "expected bright paper, got {bg}");
-        assert!(ink <= 150, "expected readable dark ink, got {ink}");
+        assert!(bg >= 220 && bg <= 252, "expected bright natural paper without harsh snap, got {bg}");
+        assert!(ink <= 170 && ink >= 60, "expected readable faint ink without crushing, got {ink}");
+    }
+
+    #[test]
+    fn auto_mode_enhances_documents_and_keeps_vivid_photos_original() {
+        // Document-like neutral page with dark text strokes
+        let mut doc = RgbImage::from_pixel(160, 200, Rgb([205, 205, 200]));
+        for row in 0..8 {
+            let y0 = 20 + row * 20;
+            for y in y0..(y0 + 4) {
+                for x in 20..140 {
+                    doc.put_pixel(x, y, Rgb([45, 45, 45]));
+                }
+            }
+        }
+        assert!(looks_like_document(&doc));
+        let auto_doc = apply_filter(&doc, FilterMode::Auto);
+        assert_ne!(auto_doc.get_pixel(10, 10).0, doc.get_pixel(10, 10).0);
+
+        // Vivid colorful photo-like image
+        let photo = RgbImage::from_fn(160, 200, |x, y| {
+            Rgb([
+                ((x * 2) % 256) as u8,
+                ((y * 2) % 256) as u8,
+                (((x + y) * 3) % 256) as u8,
+            ])
+        });
+        assert!(!looks_like_document(&photo));
+        let auto_photo = apply_filter(&photo, FilterMode::Auto);
+        assert_eq!(auto_photo, photo);
     }
 
     #[test]
