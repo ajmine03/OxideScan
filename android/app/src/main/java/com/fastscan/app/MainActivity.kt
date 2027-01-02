@@ -76,6 +76,8 @@ enum class ScanMode(val label: String) {
     COLLAGE("Collage")
 }
 
+private val FULL_IMAGE_QUAD = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f)
+
 data class ScanPage(
     val rawBytes: ByteArray,
     val previewSourceBytes: ByteArray,
@@ -83,6 +85,7 @@ data class ScanPage(
     val rotateDeg: Int = 0,
     val hd: Boolean = false,
     val manualQuad: FloatArray? = null,
+    val quadSource: String = "full_image",
     val bakedOverride: ByteArray? = null
 )
 
@@ -165,21 +168,13 @@ fun FastScanApp() {
     var selectedForMerge by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     fun renderPagePreview(page: ScanPage): ByteArray {
+        val quadToUse = page.manualQuad ?: FULL_IMAGE_QUAD
         return if (page.bakedOverride != null) {
             page.bakedOverride
-        } else if (page.manualQuad != null) {
+        } else {
             FastScanNative.scanImageWithQuad(
                 page.previewSourceBytes,
-                page.manualQuad,
-                page.filter,
-                page.rotateDeg,
-                page.hd,
-                80
-            )
-        } else {
-            FastScanNative.scanImageToJpeg(
-                page.previewSourceBytes,
-                autoCrop,
+                quadToUse,
                 page.filter,
                 page.rotateDeg,
                 page.hd,
@@ -274,14 +269,15 @@ fun FastScanApp() {
                     val mlQuad = if (autoCrop) DocCornerDetector.detectNormalizedQuad(context, previewSrc) else null
                     val rawDims = readImageSize(raw)
                     val prevDims = readImageSize(previewSrc)
-                    val detector = when {
-                        !autoCrop -> "disabled"
+                    val quadSource = when {
+                        !autoCrop -> "full_image_autocrop_off"
                         mlQuad != null -> "docaligner_ml"
-                        else -> "rust_fallback"
+                        else -> "full_image_ml_rejected"
                     }
+                    val pageQuad = mlQuad ?: FULL_IMAGE_QUAD.copyOf()
                     android.util.Log.i(
                         "OxideScanDebug",
-                        "import detector=$detector conf=%.3f val=%s raw=${rawDims.first}x${rawDims.second} prev=${prevDims.first}x${prevDims.second} quad=${mlQuad?.joinToString(",") { "%.3f".format(it) } ?: "null"}".format(
+                        "import quadSource=$quadSource conf=%.3f val=%s raw=${rawDims.first}x${rawDims.second} prev=${prevDims.first}x${prevDims.second} quad=${pageQuad.joinToString(",") { "%.3f".format(it) }}".format(
                             DocCornerDetector.lastConfidence, DocCornerDetector.lastValidation
                         )
                     )
@@ -290,7 +286,8 @@ fun FastScanApp() {
                         previewSourceBytes = previewSrc,
                         filter = defaultFilter,
                         hd = activeHd,
-                        manualQuad = mlQuad
+                        manualQuad = pageQuad,
+                        quadSource = quadSource
                     )
                 }
                 if (imported.isNotEmpty()) {
@@ -299,10 +296,10 @@ fun FastScanApp() {
                     }
                     val lastIdx = imported.lastIndex
                     val mlStatus = DocCornerDetector.lastStatus
-                    val anyFallback = autoCrop && imported.any { it.manualQuad == null }
+                    val anyRejected = autoCrop && imported.any { it.quadSource == "full_image_ml_rejected" }
                     runOnMain {
-                        if (anyFallback) {
-                            Toast.makeText(context, "ML crop fallback: $mlStatus", Toast.LENGTH_SHORT).show()
+                        if (anyRejected) {
+                            Toast.makeText(context, "Kept full image ($mlStatus) — drag corners in Crop", Toast.LENGTH_SHORT).show()
                         }
                         pages = imported
                         pagePreviews = renderedAll
@@ -336,14 +333,15 @@ fun FastScanApp() {
                     val mlQuad = if (autoCrop) DocCornerDetector.detectNormalizedQuad(context, previewSrc) else null
                     val rawDims = readImageSize(rawBytes)
                     val prevDims = readImageSize(previewSrc)
-                    val detector = when {
-                        !autoCrop -> "disabled"
+                    val quadSource = when {
+                        !autoCrop -> "full_image_autocrop_off"
                         mlQuad != null -> "docaligner_ml"
-                        else -> "rust_fallback"
+                        else -> "full_image_ml_rejected"
                     }
+                    val pageQuad = mlQuad ?: FULL_IMAGE_QUAD.copyOf()
                     android.util.Log.i(
                         "OxideScanDebug",
-                        "capture detector=$detector conf=%.3f val=%s raw=${rawDims.first}x${rawDims.second} prev=${prevDims.first}x${prevDims.second} quad=${mlQuad?.joinToString(",") { "%.3f".format(it) } ?: "null"}".format(
+                        "capture quadSource=$quadSource conf=%.3f val=%s raw=${rawDims.first}x${rawDims.second} prev=${prevDims.first}x${prevDims.second} quad=${pageQuad.joinToString(",") { "%.3f".format(it) }}".format(
                             DocCornerDetector.lastConfidence, DocCornerDetector.lastValidation
                         )
                     )
@@ -352,12 +350,13 @@ fun FastScanApp() {
                         previewSourceBytes = previewSrc,
                         filter = defaultFilter,
                         hd = activeHd,
-                        manualQuad = mlQuad
+                        manualQuad = pageQuad,
+                        quadSource = quadSource
                     )
                     val rendered = try { renderPagePreview(page) } catch (_: Throwable) { page.previewSourceBytes }
                     runOnMain {
                         if (autoCrop && mlQuad == null) {
-                            Toast.makeText(context, "ML crop fallback: ${DocCornerDetector.lastStatus}", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Kept full image (${DocCornerDetector.lastStatus}) — drag corners in Crop", Toast.LENGTH_SHORT).show()
                         }
                         pages = pages + page
                         pagePreviews = pagePreviews + rendered
@@ -376,12 +375,12 @@ fun FastScanApp() {
     if (showCropScreen && activePage != null) {
         CropScreen(
             imageBytes = activePage.previewSourceBytes,
-            initialQuad = activePage.manualQuad ?: detectedQuad,
+            initialQuad = activePage.manualQuad ?: FULL_IMAGE_QUAD.copyOf(),
             onCancel = { showCropScreen = false },
             onApply = { quad ->
                 showCropScreen = false
                 detectedQuad = quad
-                updateCurrentPage { it.copy(manualQuad = quad, bakedOverride = null) }
+                updateCurrentPage { it.copy(manualQuad = quad, quadSource = "user_adjusted", bakedOverride = null) }
             }
         )
         return
@@ -478,15 +477,9 @@ fun FastScanApp() {
                 }
             },
             onCropClick = {
-                ioExecutor.execute {
-                    val q = activePage.manualQuad
-                        ?: DocCornerDetector.detectNormalizedQuad(context, activePage.previewSourceBytes)
-                        ?: FastScanNative.detectDocumentQuad(activePage.previewSourceBytes)
-                    runOnMain {
-                        if (q != null && q.size == 8) detectedQuad = q
-                        showCropScreen = true
-                    }
-                }
+                val q = activePage.manualQuad ?: FULL_IMAGE_QUAD.copyOf()
+                detectedQuad = q
+                showCropScreen = true
             },
             onPrivacyClick = { showPrivacyScreen = true },
             onSignClick = { showSignatureScreen = true },
@@ -533,71 +526,39 @@ fun FastScanApp() {
                                 val prevDims = readImageSize(p.previewSourceBytes)
                                 var normDims = 0 to 0
                                 var sourceUsed = "unknown"
-                                val proc = when {
-                                    p.bakedOverride != null -> {
-                                        sourceUsed = "bakedOverride"
-                                        p.bakedOverride
-                                    }
-                                    p.manualQuad != null -> {
-                                        val fromRaw = FastScanNative.scanImageWithQuad(
-                                            p.rawBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                        )
-                                        if (fromRaw != null) {
-                                            sourceUsed = "rawBytes_manualQuad"
-                                            fromRaw
-                                        } else {
-                                            val normalized = decodeAndNormalizeForRust(p.rawBytes, 3000)
-                                            if (normalized != null) {
-                                                normDims = readImageSize(normalized)
-                                                val fromNorm = FastScanNative.scanImageWithQuad(
-                                                    normalized, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                                )
-                                                if (fromNorm != null) {
-                                                    sourceUsed = "android_decoded_max3000_manualQuad"
-                                                    fromNorm
-                                                } else {
-                                                    sourceUsed = "previewSourceBytes_fallback"
-                                                    FastScanNative.scanImageWithQuad(
-                                                        p.previewSourceBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                                    )
-                                                }
+                                // Always export with the exact quad shown in CropScreen (never Rust fallback auto-crop).
+                                val exportQuad = p.manualQuad ?: FULL_IMAGE_QUAD
+                                val proc = if (p.bakedOverride != null) {
+                                    sourceUsed = "bakedOverride"
+                                    p.bakedOverride
+                                } else {
+                                    val fromRaw = FastScanNative.scanImageWithQuad(
+                                        p.rawBytes, exportQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                    )
+                                    if (fromRaw != null) {
+                                        sourceUsed = "rawBytes_quad"
+                                        fromRaw
+                                    } else {
+                                        val normalized = decodeAndNormalizeForRust(p.rawBytes, 3000)
+                                        if (normalized != null) {
+                                            normDims = readImageSize(normalized)
+                                            val fromNorm = FastScanNative.scanImageWithQuad(
+                                                normalized, exportQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                            )
+                                            if (fromNorm != null) {
+                                                sourceUsed = "android_decoded_max3000_quad"
+                                                fromNorm
                                             } else {
                                                 sourceUsed = "previewSourceBytes_fallback"
                                                 FastScanNative.scanImageWithQuad(
-                                                    p.previewSourceBytes, p.manualQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                                    p.previewSourceBytes, exportQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
                                                 )
                                             }
-                                        }
-                                    }
-                                    else -> {
-                                        val fromRaw = FastScanNative.scanImageToJpeg(
-                                            p.rawBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                        )
-                                        if (fromRaw != null) {
-                                            sourceUsed = "rawBytes_auto"
-                                            fromRaw
                                         } else {
-                                            val normalized = decodeAndNormalizeForRust(p.rawBytes, 3000)
-                                            if (normalized != null) {
-                                                normDims = readImageSize(normalized)
-                                                val fromNorm = FastScanNative.scanImageToJpeg(
-                                                    normalized, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                                )
-                                                if (fromNorm != null) {
-                                                    sourceUsed = "android_decoded_max3000_auto"
-                                                    fromNorm
-                                                } else {
-                                                    sourceUsed = "previewSourceBytes_fallback"
-                                                    FastScanNative.scanImageToJpeg(
-                                                        p.previewSourceBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                                    )
-                                                }
-                                            } else {
-                                                sourceUsed = "previewSourceBytes_fallback"
-                                                FastScanNative.scanImageToJpeg(
-                                                    p.previewSourceBytes, autoCrop, p.filter, p.rotateDeg, p.hd, jpegQuality
-                                                )
-                                            }
+                                            sourceUsed = "previewSourceBytes_fallback"
+                                            FastScanNative.scanImageWithQuad(
+                                                p.previewSourceBytes, exportQuad, p.filter, p.rotateDeg, p.hd, jpegQuality
+                                            )
                                         }
                                     }
                                 } ?: throw IllegalStateException("Failed to process page ${idx + 1}")
@@ -612,7 +573,7 @@ fun FastScanApp() {
                                 }
                                 android.util.Log.i(
                                     "OxideScanDebug",
-                                    "export page=${idx + 1} format=$inputFmt rawLen=${p.rawBytes.size} source=$sourceUsed fellBackToPreview=$fellBack raw=${rawDims.first}x${rawDims.second} norm=${normDims.first}x${normDims.second} prev=${prevDims.first}x${prevDims.second} out=${outDims.first}x${outDims.second} filter=${p.filter} quad=${p.manualQuad?.joinToString(",") { "%.3f".format(it) } ?: "auto"}"
+                                    "export page=${idx + 1} format=$inputFmt rawLen=${p.rawBytes.size} source=$sourceUsed quadSource=${p.quadSource} fellBackToPreview=$fellBack raw=${rawDims.first}x${rawDims.second} norm=${normDims.first}x${normDims.second} prev=${prevDims.first}x${prevDims.second} out=${outDims.first}x${outDims.second} filter=${p.filter} quad=${exportQuad.joinToString(",") { "%.3f".format(it) }}"
                                 )
                                 paths.add(File(tmpDir, "p_$idx.jpg").apply { writeBytes(proc) }.absolutePath)
                             }
