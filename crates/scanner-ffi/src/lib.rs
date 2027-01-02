@@ -9,6 +9,60 @@ use scanner_core::{
 use std::fs::File;
 use std::io::BufWriter;
 
+#[cfg(target_os = "android")]
+fn log_jni_error(msg: &str) {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int};
+
+    extern "C" {
+        fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+
+    const ANDROID_LOG_ERROR: c_int = 6;
+    if let (Ok(tag), Ok(text)) = (CString::new("OxideScanDebug"), CString::new(msg)) {
+        // SAFETY: tag and text are valid NUL-terminated C strings alive for this call.
+        unsafe {
+            __android_log_write(ANDROID_LOG_ERROR, tag.as_ptr(), text.as_ptr());
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn log_jni_error(msg: &str) {
+    eprintln!("[OxideScanDebug] {msg}");
+}
+
+fn sniff_image_format(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        return "jpeg";
+    }
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return "png";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "webp";
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return match &bytes[8..12] {
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"mif1" | b"msf1" => {
+                "heic/heif"
+            }
+            b"avif" | b"avis" => "avif",
+            _ => "isobmff",
+        };
+    }
+    "unknown"
+}
+
+fn hex_head(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .take(12)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
 fn filter_from_code(code: jint) -> FilterMode {
     match code {
         0 => FilterMode::Original,
@@ -34,12 +88,23 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_scanImageToJp
 ) -> jbyteArray {
     let bytes = match env.convert_byte_array(input_bytes) {
         Ok(b) => b,
-        Err(_) => return std::ptr::null_mut(),
+        Err(e) => {
+            log_jni_error(&format!("scanImageToJpeg: convert_byte_array failed: {e}"));
+            return std::ptr::null_mut();
+        }
     };
 
+    let fmt = sniff_image_format(&bytes);
     let img = match decode_oriented_rgb(&bytes) {
         Ok(i) => i,
-        Err(_) => return std::ptr::null_mut(),
+        Err(e) => {
+            log_jni_error(&format!(
+                "scanImageToJpeg: decode failed fmt={fmt} len={} head={}: {e}",
+                bytes.len(),
+                hex_head(&bytes)
+            ));
+            return std::ptr::null_mut();
+        }
     };
 
     let opts = ScanOptions {
@@ -54,12 +119,25 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_scanImageToJp
     let q = quality.clamp(1, 100) as u8;
     let jpg = match encode_jpeg(&res.image, q) {
         Ok(j) => j,
-        Err(_) => return std::ptr::null_mut(),
+        Err(e) => {
+            log_jni_error(&format!(
+                "scanImageToJpeg: encode failed {}x{} q={q}: {e}",
+                res.image.width(),
+                res.image.height()
+            ));
+            return std::ptr::null_mut();
+        }
     };
 
     match env.byte_array_from_slice(&jpg) {
         Ok(arr) => arr.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+        Err(e) => {
+            log_jni_error(&format!(
+                "scanImageToJpeg: byte_array_from_slice failed jpg_len={}: {e}",
+                jpg.len()
+            ));
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -70,11 +148,24 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_detectDocumen
     _class: JClass,
     input_bytes: JByteArray,
 ) -> jfloatArray {
-    let Ok(bytes) = env.convert_byte_array(input_bytes) else {
-        return std::ptr::null_mut();
+    let bytes = match env.convert_byte_array(input_bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            log_jni_error(&format!("detectDocumentQuad: convert_byte_array failed: {e}"));
+            return std::ptr::null_mut();
+        }
     };
-    let Ok(rgb) = decode_oriented_rgb(&bytes) else {
-        return std::ptr::null_mut();
+    let fmt = sniff_image_format(&bytes);
+    let rgb = match decode_oriented_rgb(&bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            log_jni_error(&format!(
+                "detectDocumentQuad: decode failed fmt={fmt} len={} head={}: {e}",
+                bytes.len(),
+                hex_head(&bytes)
+            ));
+            return std::ptr::null_mut();
+        }
     };
     let w = rgb.width().max(1) as f32;
     let h = rgb.height().max(1) as f32;
@@ -85,10 +176,15 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_detectDocumen
         q.br.x / w, q.br.y / h,
         q.bl.x / w, q.bl.y / h,
     ];
-    let Ok(out) = env.new_float_array(8) else {
-        return std::ptr::null_mut();
+    let out = match env.new_float_array(8) {
+        Ok(a) => a,
+        Err(e) => {
+            log_jni_error(&format!("detectDocumentQuad: new_float_array failed: {e}"));
+            return std::ptr::null_mut();
+        }
     };
-    if env.set_float_array_region(&out, 0, &coords).is_err() {
+    if let Err(e) = env.set_float_array_region(&out, 0, &coords) {
+        log_jni_error(&format!("detectDocumentQuad: set_float_array_region failed: {e}"));
         return std::ptr::null_mut();
     }
     out.into_raw()
@@ -106,15 +202,29 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_scanImageWith
     hd_sharpen: jboolean,
     quality: jint,
 ) -> jbyteArray {
-    let Ok(bytes) = env.convert_byte_array(input_bytes) else {
-        return std::ptr::null_mut();
+    let bytes = match env.convert_byte_array(input_bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            log_jni_error(&format!("scanImageWithQuad: convert_byte_array failed: {e}"));
+            return std::ptr::null_mut();
+        }
     };
     let mut coords = [0f32; 8];
-    if env.get_float_array_region(&quad_norm, 0, &mut coords).is_err() {
+    if let Err(e) = env.get_float_array_region(&quad_norm, 0, &mut coords) {
+        log_jni_error(&format!("scanImageWithQuad: get_float_array_region failed: {e}"));
         return std::ptr::null_mut();
     }
-    let Ok(rgb) = decode_oriented_rgb(&bytes) else {
-        return std::ptr::null_mut();
+    let fmt = sniff_image_format(&bytes);
+    let rgb = match decode_oriented_rgb(&bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            log_jni_error(&format!(
+                "scanImageWithQuad: decode failed fmt={fmt} len={} head={}: {e}",
+                bytes.len(),
+                hex_head(&bytes)
+            ));
+            return std::ptr::null_mut();
+        }
     };
     let w = rgb.width().max(1) as f32;
     let h = rgb.height().max(1) as f32;
@@ -132,12 +242,27 @@ pub extern "system" fn Java_com_fastscan_app_native_FastScanNative_scanImageWith
         hd_sharpen: hd_sharpen == JNI_TRUE,
     };
     let res = scan_image(&rgb, &opts);
-    let Ok(jpg) = encode_jpeg(&res.image, quality.clamp(1, 100) as u8) else {
-        return std::ptr::null_mut();
+    let q = quality.clamp(1, 100) as u8;
+    let jpg = match encode_jpeg(&res.image, q) {
+        Ok(j) => j,
+        Err(e) => {
+            log_jni_error(&format!(
+                "scanImageWithQuad: encode failed {}x{} q={q}: {e}",
+                res.image.width(),
+                res.image.height()
+            ));
+            return std::ptr::null_mut();
+        }
     };
     match env.byte_array_from_slice(&jpg) {
         Ok(arr) => arr.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+        Err(e) => {
+            log_jni_error(&format!(
+                "scanImageWithQuad: byte_array_from_slice failed jpg_len={}: {e}",
+                jpg.len()
+            ));
+            std::ptr::null_mut()
+        }
     }
 }
 
