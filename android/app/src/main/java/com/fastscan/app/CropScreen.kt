@@ -56,6 +56,14 @@ fun CropScreen(
                     IconButton(onClick = onCancel) { Icon(Icons.Default.Close, "Cancel") }
                 },
                 actions = {
+                    TextButton(onClick = {
+                        corners[0] = Offset(0f, 0f)
+                        corners[1] = Offset(1f, 0f)
+                        corners[2] = Offset(1f, 1f)
+                        corners[3] = Offset(0f, 1f)
+                    }) {
+                        Text("Reset")
+                    }
                     IconButton(onClick = {
                         onApply(
                             floatArrayOf(
