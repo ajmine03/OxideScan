@@ -140,11 +140,11 @@ object DocCornerDetector {
                 runs.add(r)
                 val peaksStr = r.peaks.joinToString(",") { "%.3f".format(it) }
                 val quadStr = r.quad?.joinToString(",") { "%.3f".format(it) } ?: "null"
+                val padPct = (padFrac * 100).roundToInt()
+                val colorName = if (USE_BGR) "bgr" else "rgb"
                 Log.i(
                     TAG,
-                    "detect_run pad=${(padFrac * 100).roundToInt()}% color=${if (USE_BGR) "bgr" else "rgb"} conf=%.3f peaks=[%s] val=%s quad=[%s]".format(
-                        r.minPeak, peaksStr, r.validation, quadStr
-                    )
+                    "detect_run pad=$padPct% color=$colorName conf=${"%.3f".format(r.minPeak)} peaks=[$peaksStr] val=${r.validation} quad=[$quadStr]"
                 )
             }
 
@@ -193,15 +193,13 @@ object DocCornerDetector {
                 lastConfidence = bestMinPeak
                 lastPeaks = bestPeaks
                 lastValidation = "consensus:$bestAgreeLabels"
-                lastStatus = "ok [$bestAgreeLabels] conf=%.3f".format(bestMinPeak)
+                val confStr = "%.3f".format(bestMinPeak)
+                val finalQuadStr = bestConsensus.joinToString(",") { "%.3f".format(it) }
+                lastStatus = "ok [$bestAgreeLabels] conf=$confStr"
                 val overlayPath = saveQuadOverlay(context, bitmap, bestConsensus, true)
                 Log.i(
                     TAG,
-                    "detect_final decision=ACCEPT agreeing=[$bestAgreeLabels] conf=%.3f quad=[%s] overlay=%s".format(
-                        bestMinPeak,
-                        bestConsensus.joinToString(",") { "%.3f".format(it) },
-                        overlayPath ?: "none"
-                    )
+                    "detect_final decision=ACCEPT agreeing=[$bestAgreeLabels] conf=$confStr quad=[$finalQuadStr] overlay=${overlayPath ?: "none"}"
                 )
                 bestConsensus
             } else {
@@ -257,7 +255,7 @@ object DocCornerDetector {
 
         val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
         resized.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
-        resized.recycle()
+        if (resized !== src) resized.recycle()
 
         val plane = INPUT_SIZE * INPUT_SIZE
         val floatData = FloatArray(3 * plane)
