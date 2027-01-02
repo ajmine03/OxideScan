@@ -1,18 +1,43 @@
-use crate::geometry::{Point, Quad};
+use crate::geometry::{validate_quad, Point, Quad};
 use image::{imageops::FilterType, RgbImage};
 use std::collections::VecDeque;
 
-fn cross(o: Point, a: Point, b: Point) -> f32 {
-    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+/// Structured diagnostics returned alongside a detected document quad.
+#[derive(Debug, Clone)]
+pub struct DetectionInfo {
+    pub quad: Quad,
+    pub detector: &'static str,
+    pub confidence: f32,
+    pub validation: &'static str,
+    pub used_full_image: bool,
+    pub blob_ratio: f32,
+    pub quad_area_ratio: f32,
 }
 
-fn is_convex_quad(q: &Quad) -> bool {
+impl DetectionInfo {
+    fn full_image(w: u32, h: u32, reason: &'static str, blob_ratio: f32, quad_area_ratio: f32, confidence: f32) -> Self {
+        Self {
+            quad: Quad::full_image(w, h),
+            detector: "full_image_fallback",
+            confidence,
+            validation: reason,
+            used_full_image: true,
+            blob_ratio,
+            quad_area_ratio,
+        }
+    }
+}
+
+/// Returns true if point `(px, py)` lies inside or on the convex/ordered quad `q`.
+fn point_in_quad(q: &Quad, px: f32, py: f32) -> bool {
     let pts = [q.tl, q.tr, q.br, q.bl];
     let mut sign = 0i8;
     for i in 0..4 {
-        let c = cross(pts[i], pts[(i + 1) % 4], pts[(i + 2) % 4]);
+        let a = pts[i];
+        let b = pts[(i + 1) % 4];
+        let c = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
         if c.abs() < 1e-3 {
-            return false;
+            continue;
         }
         let s = if c > 0.0 { 1 } else { -1 };
         if sign == 0 {
@@ -20,49 +45,6 @@ fn is_convex_quad(q: &Quad) -> bool {
         } else if sign != s {
             return false;
         }
-    }
-    true
-}
-
-fn angle_deg(a: Point, vertex: Point, b: Point) -> f32 {
-    let v1x = a.x - vertex.x;
-    let v1y = a.y - vertex.y;
-    let v2x = b.x - vertex.x;
-    let v2y = b.y - vertex.y;
-    let n1 = (v1x * v1x + v1y * v1y).sqrt();
-    let n2 = (v2x * v2x + v2y * v2y).sqrt();
-    if n1 < 1e-3 || n2 < 1e-3 {
-        return 0.0;
-    }
-    let cos = ((v1x * v2x + v1y * v2y) / (n1 * n2)).clamp(-1.0, 1.0);
-    cos.acos().to_degrees()
-}
-
-fn is_plausible_document_quad(q: &Quad) -> bool {
-    if !is_convex_quad(q) {
-        return false;
-    }
-    let top = q.tl.dist(q.tr);
-    let bottom = q.bl.dist(q.br);
-    let left = q.tl.dist(q.bl);
-    let right = q.tr.dist(q.br);
-
-    if top.min(bottom) < 20.0 || left.min(right) < 20.0 {
-        return false;
-    }
-    let h_ratio = top.max(bottom) / top.min(bottom);
-    let v_ratio = left.max(right) / left.min(right);
-    if h_ratio > 1.55 || v_ratio > 1.55 {
-        return false;
-    }
-    let angles = [
-        angle_deg(q.bl, q.tl, q.tr),
-        angle_deg(q.tl, q.tr, q.br),
-        angle_deg(q.tr, q.br, q.bl),
-        angle_deg(q.br, q.bl, q.tl),
-    ];
-    if angles.iter().any(|&a| !(50.0..=130.0).contains(&a)) {
-        return false;
     }
     true
 }
@@ -385,19 +367,20 @@ fn best_quad_from_hull(hull: &[Point]) -> Option<Quad> {
     Some(Quad::from_points(best_pts))
 }
 
-/// Fast automatic document quad detector.
+/// Fast automatic document quad detector with diagnostics.
 ///
 /// 1. Keeps clean digital screenshots untouched.
 /// 2. Segments the bright, low-saturation paper sheet on any cluttered background
 ///    (hands, desk, floor, shoes, clothes).
 /// 3. Isolates the single largest connected paper region, builds its convex hull,
 ///    and selects the maximum-area inscribed quadrilateral (classic CV approach).
-/// 4. Validates convexity, angles, and opposite-side ratios.
-pub fn detect_document_quad(img: &RgbImage) -> Quad {
+/// 4. Validates convexity, tilt-friendly angles/side ratios, dominance, and
+///    paper-mask retention. Falls back to the full image whenever doubtful.
+pub fn detect_document_quad_with_info(img: &RgbImage) -> DetectionInfo {
     let orig_w = img.width();
     let orig_h = img.height();
     if orig_w < 32 || orig_h < 32 {
-        return Quad::full_image(orig_w, orig_h);
+        return DetectionInfo::full_image(orig_w, orig_h, "image_too_small", 0.0, 1.0, 0.0);
     }
 
     let max_dim = 320u32;
@@ -414,45 +397,86 @@ pub fn detect_document_quad(img: &RgbImage) -> Quad {
     let w = sw as usize;
     let h = sh as usize;
     if looks_like_flat_page_or_screenshot(&gray, w, h) {
-        return Quad::full_image(orig_w, orig_h);
+        return DetectionInfo::full_image(orig_w, orig_h, "flat_page_or_screenshot", 1.0, 1.0, 1.0);
     }
 
     let mask = build_paper_mask(&small);
+    let total_mask_px = mask.iter().filter(|&&v| v).count().max(1) as f32;
     let blob = largest_connected_component(&mask, w, h);
     let img_area = (w * h) as f32;
     let blob_ratio = blob.len() as f32 / img_area;
 
     if !(0.12..=0.96).contains(&blob_ratio) {
-        return Quad::full_image(orig_w, orig_h);
+        return DetectionInfo::full_image(orig_w, orig_h, "blob_area_out_of_range", blob_ratio, 1.0, 0.0);
     }
 
-    // Build convex hull of the largest paper blob and pick the max-area 4 corners
+    // Build convex hull of the largest paper blob and pick the max-area 4 corners.
     let pts: Vec<(i32, i32)> = blob.iter().map(|&(x, y)| (x as i32, y as i32)).collect();
     let hull = convex_hull(pts);
     let Some(candidate) = best_quad_from_hull(&hull) else {
-        return Quad::full_image(orig_w, orig_h);
+        return DetectionInfo::full_image(orig_w, orig_h, "hull_quad_failed", blob_ratio, 1.0, 0.0);
     };
 
     let quad_area_ratio = candidate.area() / img_area;
+    if let Err(reason) = validate_quad(&candidate, sw, sh) {
+        return DetectionInfo::full_image(orig_w, orig_h, reason, blob_ratio, quad_area_ratio, 0.0);
+    }
 
-    if !(0.15..=0.97).contains(&quad_area_ratio) || !is_plausible_document_quad(&candidate) {
-        return Quad::full_image(orig_w, orig_h);
+    // Confidence checks (geometry alone is not enough — a touchpad is a valid rectangle):
+    // 1. Blob dominance: how much of all bright paper pixels belong to the chosen sheet.
+    let dominance = (blob.len() as f32 / total_mask_px).clamp(0.0, 1.0);
+    // 2. Solidity: how tightly the candidate quad wraps the paper blob.
+    let solidity = (blob.len() as f32 / candidate.area().max(1.0)).clamp(0.0, 1.0);
+    // 3. Retention: what fraction of the paper blob stays INSIDE the candidate quad.
+    let inside_count = blob
+        .iter()
+        .filter(|&&(x, y)| point_in_quad(&candidate, x as f32, y as f32))
+        .count();
+    let retention = inside_count as f32 / blob.len().max(1) as f32;
+
+    let confidence = (0.40 * dominance + 0.35 * solidity + 0.25 * retention).clamp(0.0, 1.0);
+
+    // If a large portion of the segmented sheet would be clipped off, or multiple
+    // competing bright regions make this crop doubtful, keep the full image.
+    if retention < 0.88 {
+        return DetectionInfo::full_image(orig_w, orig_h, "would_clip_paper_blob", blob_ratio, quad_area_ratio, confidence);
+    }
+    if dominance < 0.55 {
+        return DetectionInfo::full_image(orig_w, orig_h, "ambiguous_bright_regions", blob_ratio, quad_area_ratio, confidence);
+    }
+    if confidence < 0.52 {
+        return DetectionInfo::full_image(orig_w, orig_h, "low_confidence", blob_ratio, quad_area_ratio, confidence);
     }
 
     let inv_sx = orig_w as f32 / sw as f32;
     let inv_sy = orig_h as f32 / sh as f32;
     let scaled = candidate.scale(inv_sx, inv_sy);
 
-    // Add a tiny safety margin (~1.2%) outward so thin colored borders/headers
-    // (e.g. receipt badges or table edges) are never shaved off by rounding/erosion.
-    let mx = orig_w as f32 * 0.012;
-    let my = orig_h as f32 * 0.012;
+    // Add a small outward safety margin (~1.5%) so thin colored borders/headers
+    // or edge lines are not shaved off by rounding/erosion.
+    let mx = orig_w as f32 * 0.015;
+    let my = orig_h as f32 * 0.015;
     let max_x = orig_w.saturating_sub(1) as f32;
     let max_y = orig_h.saturating_sub(1) as f32;
-    Quad {
+    let quad = Quad {
         tl: Point::new((scaled.tl.x - mx).clamp(0.0, max_x), (scaled.tl.y - my).clamp(0.0, max_y)),
         tr: Point::new((scaled.tr.x + mx).clamp(0.0, max_x), (scaled.tr.y - my).clamp(0.0, max_y)),
         br: Point::new((scaled.br.x + mx).clamp(0.0, max_x), (scaled.br.y + my).clamp(0.0, max_y)),
         bl: Point::new((scaled.bl.x - mx).clamp(0.0, max_x), (scaled.bl.y + my).clamp(0.0, max_y)),
+    };
+
+    DetectionInfo {
+        quad,
+        detector: "rust_fallback",
+        confidence,
+        validation: "ok",
+        used_full_image: false,
+        blob_ratio,
+        quad_area_ratio,
     }
+}
+
+/// Fast automatic document quad detector returning only the final quad.
+pub fn detect_document_quad(img: &RgbImage) -> Quad {
+    detect_document_quad_with_info(img).quad
 }
