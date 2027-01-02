@@ -70,7 +70,8 @@ fn filter_from_code(code: jint) -> FilterMode {
         2 => FilterMode::BlackWhite,
         3 => FilterMode::MagicColor,
         4 => FilterMode::Lighten,
-        _ => FilterMode::BlackWhite,
+        5 => FilterMode::Auto,
+        _ => FilterMode::Auto,
     }
 }
 

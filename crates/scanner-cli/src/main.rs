@@ -148,6 +148,7 @@ fn write_debug_bundle(
 
 fn parse_filter(s: &str) -> Result<FilterMode, String> {
     match s.to_lowercase().as_str() {
+        "auto" => Ok(FilterMode::Auto),
         "bw" | "blackwhite" => Ok(FilterMode::BlackWhite),
         "magic" | "color" => Ok(FilterMode::MagicColor),
         "gray" | "grey" | "grayscale" => Ok(FilterMode::Grayscale),
@@ -184,7 +185,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut positionals = Vec::new();
-    let mut filter = FilterMode::BlackWhite;
+    let mut filter = FilterMode::Auto;
     let mut quality = 82u8;
     let mut auto_crop = true;
     let mut rotate_degrees = 0u32;
