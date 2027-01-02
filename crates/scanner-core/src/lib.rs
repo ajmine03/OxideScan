@@ -4,10 +4,10 @@ pub mod filter;
 pub mod geometry;
 pub mod tools;
 
-pub use detect::detect_document_quad;
+pub use detect::{detect_document_quad, detect_document_quad_with_info, DetectionInfo};
 pub use exif::{apply_exif_orientation, decode_oriented_rgb, read_jpeg_exif_orientation};
 pub use filter::{apply_filter, FilterMode};
-pub use geometry::{perspective_warp, Point, Quad};
+pub use geometry::{perspective_warp, validate_quad, validate_quad_normalized, Point, Quad};
 pub use tools::{
     compose_collage, compose_id_card_a4, mosaic_rect, redact_rect, rotate, sharpen_hd,
     stamp_overlay, Rect,
@@ -227,5 +227,57 @@ mod tests {
         let ink = mc.get_pixel(60, 60).0[0];
         assert!(bg >= 245, "expected bright paper, got {bg}");
         assert!(ink <= 150, "expected readable dark ink, got {ink}");
+    }
+
+    #[test]
+    fn quad_from_points_orders_rotated_corners_consistently() {
+        // Rotated ~35 deg rectangle — naive x+y / y-x ordering can duplicate or flip corners.
+        let pts = [
+            Point::new(300.0, 200.0),
+            Point::new(150.0, 60.0),
+            Point::new(40.0, 240.0),
+            Point::new(190.0, 380.0),
+        ];
+        let q = Quad::from_points(pts);
+        // Must preserve all 4 distinct input vertices
+        let mut out_set = [q.tl, q.tr, q.br, q.bl];
+        assert!(q.signed_area() > 0.0, "expected CW winding in image coords");
+        assert!(validate_quad(&q, 400, 450).is_ok());
+        for p in pts {
+            assert!(out_set.iter().any(|o| o.dist(p) < 1e-3));
+        }
+        // TL should be the vertex with smallest x+y
+        out_set.sort_by(|a, b| (a.x + a.y).total_cmp(&(b.x + b.y)));
+        assert!(q.tl.dist(out_set[0]) < 1e-3);
+    }
+
+    #[test]
+    fn validate_quad_rejects_bad_crops_and_allows_tilted_pages() {
+        // Concave (dart) quad must fail
+        let concave = Quad {
+            tl: Point::new(50.0, 50.0),
+            tr: Point::new(350.0, 50.0),
+            br: Point::new(200.0, 150.0),
+            bl: Point::new(50.0, 450.0),
+        };
+        assert!(validate_quad(&concave, 400, 500).is_err());
+
+        // Extreme thin sliver must fail
+        let sliver = Quad {
+            tl: Point::new(10.0, 200.0),
+            tr: Point::new(390.0, 200.0),
+            br: Point::new(390.0, 240.0),
+            bl: Point::new(10.0, 240.0),
+        };
+        assert!(validate_quad(&sliver, 400, 500).is_err());
+
+        // Moderately tilted perspective trapezoid must pass
+        let tilted = Quad {
+            tl: Point::new(80.0, 60.0),
+            tr: Point::new(320.0, 75.0),
+            br: Point::new(370.0, 440.0),
+            bl: Point::new(30.0, 425.0),
+        };
+        assert!(validate_quad(&tilted, 400, 500).is_ok());
     }
 }
