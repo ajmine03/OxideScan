@@ -513,12 +513,12 @@ fun FastScanApp() {
                     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                     val tmpDir = File(context.cacheDir, "tmp_$stamp").apply { mkdirs() }
                     var err = ""
+                    val previewFallbackPages = mutableListOf<Int>()
                     val outPdf = File(currentDir, "OxideScan_$stamp.pdf")
                     try {
                         currentDir.mkdirs()
                         val paths = mutableListOf<String>()
 
-                        var previewFallbackPages = mutableListOf<Int>()
                         if (activeMode == ScanMode.ID_CARD && snapshot.size >= 2) {
                             val a4 = FastScanNative.composeIdCardA4(
                                 snapshot[0].bakedOverride ?: snapshot[0].rawBytes,
