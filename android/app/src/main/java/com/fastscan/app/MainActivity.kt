@@ -138,7 +138,7 @@ fun FastScanApp() {
     var docs by remember { mutableStateOf(loadDocs(currentDir)) }
     LaunchedEffect(currentDir) { docs = loadDocs(currentDir) }
 
-    var defaultFilter by remember { mutableIntStateOf(FastScanNative.FILTER_MAGIC_COLOR) }
+    var defaultFilter by remember { mutableIntStateOf(FastScanNative.FILTER_AUTO) }
     var jpegQuality by remember { mutableIntStateOf(78) }
     var autoCrop by remember { mutableStateOf(true) }
 
@@ -1089,6 +1089,7 @@ private fun SettingsScreen(
                 Text("Default Filter", fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(8.dp))
                 val filters = listOf(
+                    FastScanNative.FILTER_AUTO to "Auto",
                     FastScanNative.FILTER_BW to "B&W",
                     FastScanNative.FILTER_MAGIC_COLOR to "Magic",
                     FastScanNative.FILTER_GRAYSCALE to "Gray",
@@ -1291,6 +1292,7 @@ private fun EditPreviewScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 listOf(
+                    FastScanNative.FILTER_AUTO to "Auto",
                     FastScanNative.FILTER_BW to "B&W",
                     FastScanNative.FILTER_MAGIC_COLOR to "Magic",
                     FastScanNative.FILTER_GRAYSCALE to "Gray",

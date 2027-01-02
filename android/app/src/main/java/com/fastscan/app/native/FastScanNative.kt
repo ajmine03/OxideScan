@@ -10,6 +10,7 @@ object FastScanNative {
     const val FILTER_BW = 2
     const val FILTER_MAGIC_COLOR = 3
     const val FILTER_LIGHTEN = 4
+    const val FILTER_AUTO = 5
 
     const val PRIVACY_REDACT = 0
     const val PRIVACY_MOSAIC = 1
